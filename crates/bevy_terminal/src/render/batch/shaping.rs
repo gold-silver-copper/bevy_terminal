@@ -85,7 +85,11 @@ pub(super) fn shape_run(
     cx: &mut TextContext<'_>,
 ) -> Option<ShapedRun> {
     #[cfg(test)]
-    tests::fail_planned_shape(cx, layout.config);
+    let (layout, step) = tests::scripted_shape(cx, layout);
+    #[cfg(test)]
+    if step == tests::Scripted::NoLine {
+        return None;
+    }
     if cx.failure.is_some() {
         return None;
     }
@@ -136,6 +140,10 @@ pub(super) fn shape_run(
     if let Err(failure) = shape_result {
         cx.failure.get_or_insert(failure);
         return None;
+    }
+    #[cfg(test)]
+    if step == tests::Scripted::NoInk {
+        layout.glyphs.clear();
     }
     let line = computed.buffer().lines().next()?;
     let metrics = line.metrics();
@@ -772,8 +780,8 @@ fn run_bitmaps(run: &ShapedRun) -> Option<Rect> {
         .reduce(|a, b| a.union(b))
 }
 
-/// A constrained run: the raster to draw, its translation, and for
-/// stretched glyphs the anisotropic scale its measured box still needs.
+/// A placed run: the raster to draw, its translation, and for stretched
+/// glyphs the anisotropic scale its measured box still needs.
 struct Fitted {
     run: ShapedRun,
     translate: Vec2,
@@ -788,7 +796,9 @@ struct Stretch {
     measured: Rect,
 }
 
-/// Applies Ghostty's `constraint` to `run` drawn over `columns` cells.
+/// Places `run`, shaped for `columns` cells and translated onto the primary
+/// face's baseline by `translate`, applying Ghostty's constraint for it
+/// (see [`constraint_for`]) if any.
 ///
 /// The constraint's target box comes from Ghostty's arithmetic on the run's
 /// measured box (ink for outlines, whole bitmaps for colour glyphs) and the
@@ -799,28 +809,38 @@ struct Stretch {
 /// Stretched glyphs are rasterized at the larger of their two scales and
 /// resampled to the target box when copied to the atlas.
 ///
-/// A run that cannot be measured is returned to be drawn unconstrained;
-/// `Err(None)` means shaping it again failed.
+/// Ordinary text, and a run that cannot be measured, keep their raster and
+/// bearings, centered in cells wider than the face's advance. A retry
+/// without a line or measurable ink finishes with the last measured raster;
+/// `None` means shaping it again failed.
 fn fit_run(
     target_run: Run<'_>,
     layout: RunLayout<'_>,
     cx: &mut TextContext<'_>,
     run: ShapedRun,
     translate: Vec2,
-    (constraint, measure): (Constraint, Measure),
-) -> Result<Fitted, Option<ShapedRun>> {
+) -> Option<Fitted> {
     let Run {
         text,
         face,
         columns,
     } = target_run;
     let raster = layout.raster;
+    let ordinary = |run| Fitted {
+        run,
+        translate: translate + Vec2::new(raster.face_dx, 0.0),
+        stretch: None,
+    };
+    let Some((constraint, measure)) = constraint_for(text, &run) else {
+        return Some(ordinary(run));
+    };
     let measure = |run: &ShapedRun, images: &Assets<Image>| match measure {
         Measure::Bitmaps => run_bitmaps(run),
         Measure::Ink => run_ink(run, images),
     };
     let Some(measured) = measure(&run, cx.images) else {
-        return Err(Some(run));
+        debug!("bevy_terminal: {text:?} could not be measured; drawn unconstrained");
+        return Some(ordinary(run));
     };
     // Cell pixels (y down) of the scene, which adds the uniform text offset.
     let offset = Vec2::new(0.0, raster.glyph_offset);
@@ -862,12 +882,14 @@ fn fit_run(
                 raster: request,
                 ..layout
             };
-            let Some(rescaled) = shape_run(text, face, request, cx) else {
-                // A recorded failure ends the update; a run without a line
-                // is unmeasured.
-                return Err(cx.failure.is_none().then_some(run));
-            };
-            let Some(rescaled_box) = measure(&rescaled, cx.images) else {
+            let rescaled = shape_run(text, face, request, cx)
+                .and_then(|rescaled| Some((measure(&rescaled, cx.images)?, rescaled)));
+            // A recorded failure ends the update; a retry without a line or
+            // measurable ink keeps the last measured raster.
+            if cx.failure.is_some() {
+                return None;
+            }
+            let Some((rescaled_box, rescaled)) = rescaled else {
                 break;
             };
             run = rescaled;
@@ -891,7 +913,7 @@ fn fit_run(
     let left = align(constraint.align_horizontal, target.x, target.width, drawn.x);
     let bottom = align(constraint.align_vertical, target.y, target.height, drawn.y);
     let top = raster.cell_size.y - bottom - drawn.y;
-    Ok(Fitted {
+    Some(Fitted {
         run,
         translate: (Vec2::new(left, top) - offset - measured.min).map(super::metrics::snap),
         stretch,
@@ -980,22 +1002,12 @@ pub(super) fn cached_shape<'s>(
     // in the line. Ordinary runs share the configured primary face's baseline.
     // This is an integer translation, so rasterization phase is unchanged.
     let translate = Vec2::new(0.0, raster.baseline - shaped.baseline);
-    // Text is centered in cells wider than the face; constraints position
-    // their glyphs themselves.
-    let centered = Vec2::new(raster.face_dx, 0.0);
-    let (shaped, translate, stretch) = match constraint_for(text, &shaped) {
-        Some(constraint) => match fit_run(target_run, layout, cx, shaped, translate, constraint) {
-            Ok(fitted) => (fitted.run, fitted.translate, fitted.stretch),
-            Err(None) => return Cow::Borrowed(&[]),
-            Err(Some(shaped)) => {
-                debug!("bevy_terminal: {text:?} could not be measured; drawn unconstrained");
-                (shaped, translate + centered, None)
-            }
-        },
-        None => (shaped, translate + centered, None),
+    let Some(fitted) = fit_run(target_run, layout, cx, shaped, translate) else {
+        return Cow::Borrowed(&[]);
     };
-    let mut cached = Vec::with_capacity(shaped.glyphs.len());
-    for glyph in shaped.glyphs {
+    let (translate, stretch) = (fitted.translate, fitted.stretch);
+    let mut cached = Vec::with_capacity(fitted.run.glyphs.len());
+    for glyph in fitted.run.glyphs {
         let bitmap = glyph_rect(&glyph);
         let atlas_rect = glyph.atlas_info.rect;
         // The part of Bevy's atlas drawn, the box it is drawn in, and how
@@ -1064,22 +1076,51 @@ mod tests {
     use super::*;
     use bevy::asset::RenderAssetUsages;
     use bevy::render::render_resource::{Extent3d, TextureDimension, TextureFormat};
-    use std::cell::Cell;
+    use std::cell::{Cell, RefCell};
+    use std::collections::VecDeque;
 
-    thread_local! {
-        /// How many more shapes on this thread succeed before one fails.
-        static SHAPES_BEFORE_FAILURE: Cell<Option<u32>> = const { Cell::new(None) };
+    /// What one shape does in a test that scripts shaping.
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    pub(super) enum Scripted {
+        /// Shapes as requested.
+        Real,
+        /// Shapes at this font size instead.
+        Size(f32),
+        /// Records a failure.
+        Fail,
+        /// Yields no line and records nothing.
+        NoLine,
+        /// Shapes as requested but keeps no glyph to measure.
+        NoInk,
     }
 
-    /// Fails this shape when it is the one planned to fail.
-    pub(super) fn fail_planned_shape(cx: &mut TextContext<'_>, config: &TerminalRenderConfig) {
-        let left = SHAPES_BEFORE_FAILURE.get();
-        SHAPES_BEFORE_FAILURE.set(left.and_then(|left| left.checked_sub(1)));
-        if left == Some(0) {
-            cx.failure = Some(ShapingFailure::AtlasUnavailable {
-                fonts: Box::new(config.font.clone()),
-            });
+    thread_local! {
+        /// The next shapes on this thread; later ones are real.
+        static SCRIPT: RefCell<VecDeque<Scripted>> = const { RefCell::new(VecDeque::new()) };
+    }
+
+    fn script(steps: impl IntoIterator<Item = Scripted>) {
+        SCRIPT.set(steps.into_iter().collect());
+    }
+
+    /// Takes this shape's scripted step, applying a size or failure.
+    pub(super) fn scripted_shape<'a>(
+        cx: &mut TextContext<'_>,
+        mut layout: RunLayout<'a>,
+    ) -> (RunLayout<'a>, Scripted) {
+        let step = SCRIPT
+            .with_borrow_mut(VecDeque::pop_front)
+            .unwrap_or(Scripted::Real);
+        match step {
+            Scripted::Size(size) => layout.raster.font_size = size,
+            Scripted::Fail => {
+                cx.failure = Some(ShapingFailure::AtlasUnavailable {
+                    fonts: Box::new(layout.config.font.clone()),
+                });
+            }
+            Scripted::Real | Scripted::NoLine | Scripted::NoInk => {}
         }
+        (layout, step)
     }
 
     /// White RGBA8 pixels with the given alphas.
@@ -1282,8 +1323,9 @@ mod tests {
         assert!(atlas.overflowed);
     }
 
-    #[test]
-    fn a_failed_rescale_is_not_mistaken_for_an_unmeasured_run() {
+    /// Runs `test` with a layout of FidelityWideSymbols in 11×22 cells,
+    /// where the double-width arrow must be shaped again to fit one cell.
+    fn with_symbol_layout(test: impl FnOnce(RunLayout<'_>, &mut TextContext<'_>)) {
         use super::super::metrics::{initial, refine_metrics};
         use super::super::{TerminalPlugin, TextResources};
         use crate::render::{FontFaces, TerminalSizing};
@@ -1323,53 +1365,97 @@ mod tests {
             raster,
             viewport: Vec2::splat(4096.0),
         };
-        let target = Run {
-            text: "↔",
-            face: Face::Regular,
-            columns: 1,
-        };
-        let fit = |cx: &mut TextContext<'_>, failed: bool| {
-            let run = shape_run(target.text, target.face, layout, cx).unwrap();
-            // What shaping it again sees once shaping has failed.
-            if failed {
-                cx.failure = Some(ShapingFailure::AtlasUnavailable {
-                    fonts: Box::new(config.font.clone()),
-                });
-            }
-            fit_run(
-                target,
+        test(layout, &mut cx);
+    }
+
+    const ARROW: Run<'static> = Run {
+        text: "↔",
+        face: Face::Regular,
+        columns: 1,
+    };
+
+    /// Shapes the arrow and places it with every shape scripted by `steps`,
+    /// after an unscripted first raster to compare with.
+    fn fit_arrow(
+        layout: RunLayout<'_>,
+        cx: &mut TextContext<'_>,
+        steps: &[Scripted],
+    ) -> (ShapedRun, Option<Fitted>) {
+        let initial = shape_run(ARROW.text, ARROW.face, layout, cx).unwrap();
+        script(steps.iter().copied());
+        let run = shape_run(ARROW.text, ARROW.face, layout, cx).unwrap();
+        let translate = Vec2::new(0.0, layout.raster.baseline - run.baseline);
+        let fitted = fit_run(ARROW, layout, cx, run, translate);
+        assert!(
+            SCRIPT.with_borrow(VecDeque::is_empty),
+            "every scripted shape ran"
+        );
+        (initial, fitted)
+    }
+
+    #[test]
+    fn a_failed_rescale_is_not_mistaken_for_an_unmeasured_run() {
+        with_symbol_layout(|layout, cx| {
+            let fit = |cx: &mut TextContext<'_>, steps: &[Scripted]| fit_arrow(layout, cx, steps).1;
+            // The double-width arrow is shaped again to fit its one cell.
+            assert!(fit(cx, &[]).is_some());
+            assert!(fit(cx, &[Scripted::Real, Scripted::Fail]).is_none());
+            assert!(matches!(
+                cx.failure,
+                Some(ShapingFailure::AtlasUnavailable { .. })
+            ));
+
+            // Through the shape cache: the first shape succeeds and shaping
+            // it again to fit fails, which draws and caches nothing.
+            cx.failure = None;
+            let (mut shapes, mut atlas) = (ShapeCaches::default(), UnifiedGlyphAtlas::default());
+            let mut stats = TerminalStats::default();
+            let mut context = ShapeContext {
                 layout,
                 cx,
-                run,
-                Vec2::ZERO,
-                (Constraint::SYMBOL, Measure::Ink),
-            )
-        };
-        // The double-width arrow is shaped again to fit its one cell.
-        assert!(fit(&mut cx, false).is_ok());
-        assert!(matches!(fit(&mut cx, true), Err(None)));
+                shapes: &mut shapes,
+                atlas: &mut atlas,
+                stats: &mut stats,
+            };
+            script([Scripted::Real, Scripted::Fail]);
+            assert!(cached_shape(&mut context, ARROW).is_empty());
+            assert!(context.cx.failure.is_some());
+            assert_eq!(context.shapes.lookup(ARROW.face, ARROW.text, 1), None);
+            assert!(context.shapes.entries.is_empty());
+            // The next update shapes it afresh.
+            context.cx.failure = None;
+            assert!(!cached_shape(&mut context, ARROW).is_empty());
+            assert!(context.shapes.lookup(ARROW.face, ARROW.text, 1).is_some());
+        });
+    }
 
-        // Through the shape cache: the first shape succeeds and shaping it
-        // again to fit fails, which draws and caches nothing.
-        cx.failure = None;
-        let (mut shapes, mut atlas) = (ShapeCaches::default(), UnifiedGlyphAtlas::default());
-        let mut stats = TerminalStats::default();
-        let mut context = ShapeContext {
-            layout,
-            cx: &mut cx,
-            shapes: &mut shapes,
-            atlas: &mut atlas,
-            stats: &mut stats,
-        };
-        SHAPES_BEFORE_FAILURE.set(Some(1));
-        assert!(cached_shape(&mut context, target).is_empty());
-        assert!(context.cx.failure.is_some());
-        assert_eq!(context.shapes.lookup(target.face, target.text, 1), None);
-        assert!(context.shapes.entries.is_empty());
-        // The next update shapes it afresh.
-        context.cx.failure = None;
-        assert!(!cached_shape(&mut context, target).is_empty());
-        assert!(context.shapes.lookup(target.face, target.text, 1).is_some());
+    /// A retry that yields no line, like one without measurable ink, ends
+    /// fitting with the last measured raster rather than placing that raster
+    /// as ordinary text at the first raster's baseline.
+    #[test]
+    fn an_unusable_retry_finishes_fitting_the_last_measured_raster() {
+        with_symbol_layout(|layout, cx| {
+            // The first retry is measured far too large, so it is retried.
+            let large = Scripted::Size(layout.raster.font_size * 2.0);
+            let (initial, no_line) =
+                fit_arrow(layout, cx, &[Scripted::Real, large, Scripted::NoLine]);
+            let (_, no_ink) = fit_arrow(layout, cx, &[Scripted::Real, large, Scripted::NoInk]);
+            let (no_line, no_ink) = (no_line.unwrap(), no_ink.unwrap());
+            assert!(cx.failure.is_none());
+            assert_eq!(no_line.translate, no_ink.translate);
+            assert_eq!(no_line.run.baseline, no_ink.run.baseline);
+            assert_ne!(no_line.run.baseline, initial.baseline, "the retried raster");
+            let ordinary = Vec2::new(
+                layout.raster.face_dx,
+                layout.raster.baseline - initial.baseline,
+            );
+            assert_ne!(no_line.translate, ordinary);
+            // A first raster without ink is ordinary text.
+            let (_, unmeasured) = fit_arrow(layout, cx, &[Scripted::NoInk]);
+            let unmeasured = unmeasured.unwrap();
+            assert_eq!(unmeasured.translate, ordinary);
+            assert!(unmeasured.stretch.is_none());
+        });
     }
 
     #[test]
