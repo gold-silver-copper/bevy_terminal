@@ -1742,6 +1742,35 @@ fn delayed_scenes_coalesce_completely_and_removed_renderers_release_state() {
             .changed_rows,
         3
     );
+    // A change that leaves every row as drawn builds no scene, even with one
+    // outstanding.
+    {
+        let mut update = grid(&mut app, entity);
+        update.set_cursor_position((1, 1));
+        update.set_cursor_position((0, 0));
+    }
+    app.update();
+    let queued = |app: &App| {
+        app.world()
+            .resource::<SceneQueue>()
+            .scenes
+            .contains_key(&target)
+    };
+    assert!(!queued(&app), "an unchanged frame is not upgraded");
+    // Once drawn, moving the cursor repaints its old and new rows alone.
+    let state = app.world().get::<BatchMainState>(entity).unwrap();
+    state.submissions.acknowledge();
+    {
+        let mut update = grid(&mut app, entity);
+        update.set_cursor_visible(true);
+        update.set_cursor_position((1, 2));
+    }
+    app.update();
+    assert!(queued(&app));
+    collect_batch_scenes(app.world_mut(), &mut pending);
+    assert!(!pending.scenes[&target].clear);
+    let stats = app.world().get::<TerminalStats>(entity).unwrap();
+    assert_eq!(stats.changed_rows, 2);
 
     for width in [8, 2, 6] {
         {

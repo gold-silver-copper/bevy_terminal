@@ -308,8 +308,7 @@ impl Replay {
             config: &config,
             palette,
             raster,
-            changed: &[],
-            full: true,
+            repaint: Repaint::Full,
             destination,
             blink,
         };

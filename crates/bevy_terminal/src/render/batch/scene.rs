@@ -216,7 +216,7 @@ pub(super) enum PlacedInk {
     Color,
 }
 
-/// Builds the scene that repaints `changed` rows (every row when `full`).
+/// Builds the scene that repaints the rows `repaint` names.
 ///
 /// Glyph ink is not confined to its row: like Ghostty, accents, stacked marks
 /// and tall scripts overflow into the rows above and below, and only the
@@ -246,11 +246,11 @@ pub(super) fn build_scene(
         config,
         palette,
         raster,
-        changed,
-        full,
+        repaint,
         destination,
         blink,
     } = input;
+    let full = matches!(repaint, Repaint::Full);
     let size = terminal_pixel_size(grid.size(), &raster).as_vec2();
     let height = grid.size().height;
     scratch.clear();
@@ -307,10 +307,9 @@ pub(super) fn build_scene(
     };
 
     // A full scene changes every row.
-    let (changed, every_row) = if full {
-        (&[][..], 0..height)
-    } else {
-        (changed, 0..0)
+    let (changed, every_row) = match repaint {
+        Repaint::Full => (&[][..], 0..height),
+        Repaint::Rows(changed) => (changed, 0..0),
     };
     let changed = changed.iter().copied().chain(every_row);
     // Changed rows and every row their previous ink reached.
@@ -551,18 +550,26 @@ pub(super) fn build_scene(
 }
 
 /// What a scene draws: a grid with its configuration,
-/// resolved theme and raster metrics, the rows to repaint (ignored when
-/// `full`), the target texture and the blink phases.
+/// resolved theme and raster metrics, the rows to repaint, the target
+/// texture and the blink phases.
 #[derive(Clone, Copy)]
 pub(super) struct SceneInput<'a> {
     pub(super) grid: &'a TerminalGrid,
     pub(super) config: &'a TerminalRenderConfig,
     pub(super) palette: &'a Palette,
     pub(super) raster: RasterMetrics,
-    pub(super) changed: &'a [u16],
-    pub(super) full: bool,
+    pub(super) repaint: Repaint<'a>,
     pub(super) destination: AssetId<Image>,
     pub(super) blink: BlinkPhases,
+}
+
+/// The rows a scene repaints.
+#[derive(Clone, Copy)]
+pub(super) enum Repaint<'a> {
+    /// Every row, on a cleared texture.
+    Full,
+    /// These rows (and those their ink reaches), over what is drawn.
+    Rows(&'a [u16]),
 }
 
 /// Lays out the rows of one scene.

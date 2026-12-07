@@ -12,7 +12,7 @@ mod sprite;
 use gpu::{extract_batch_scenes, init_batch_pipelines, load_shader, render_batch_scenes};
 use metrics::{RasterMetrics, measure_advance, physical_config, refine_metrics, resolve_metrics};
 use quad::QuadInstance;
-use scene::{RowStates, SceneInput, SceneScratch, build_scene};
+use scene::{Repaint, RowStates, SceneInput, SceneScratch, build_scene};
 use shaping::{AtlasUpload, ShapeCaches, UnifiedGlyphAtlas};
 
 use std::{
@@ -1120,7 +1120,7 @@ fn sync_terminal(
         shapes,
         glyph_atlas,
         scratch,
-        repaint_rows,
+        repaint_rows: rows,
         ..
     } = state;
     // An unmeasured cell is not geometry: no scene or measured geometry is
@@ -1176,25 +1176,18 @@ fn sync_terminal(
         && retained.rows.blinking().next().is_some();
     let cursor_blink_changed = blink.cursor_hidden != retained.blink.cursor_hidden
         && retained.drawn.is_some_and(|drawn| drawn.cursor_shown);
-    if retained.drawn.is_some_and(|drawn| {
-        drawn.grid == grid.identity()
-            && drawn.revision == grid.revision()
-            && !config_changed
-            && !text_assets_changed
-            && !text_blink_changed
-            && !cursor_blink_changed
-    }) {
-        // Keep the recorded phases current so an irrelevant flip is not
-        // mistaken for a change once blinking content appears later.
-        retained.blink = blink;
-        return Ok(None);
-    }
-
     let now = Drawn::of(grid);
-    let mut rows = std::mem::take(repaint_rows);
-    rows.clear();
-    let mut full = match retained.drawn {
+    // Another configuration, glyph cache, grid or size repaints every row.
+    let repaint = match retained.drawn {
+        _ if config_changed || text_assets_changed => Repaint::Full,
         Some(drawn) if drawn.grid == now.grid && drawn.size == now.size => {
+            if drawn.revision == now.revision && !text_blink_changed && !cursor_blink_changed {
+                // Keep the recorded phases current so an irrelevant flip is
+                // not mistaken for a change once blinking content appears.
+                retained.blink = blink;
+                return Ok(None);
+            }
+            rows.clear();
             rows.extend(grid.rows_changed_since(drawn.revision));
             if drawn.cursor != now.cursor || drawn.cursor_shown != now.cursor_shown {
                 rows.extend([drawn.cursor.y, now.cursor.y]);
@@ -1207,20 +1200,22 @@ fn sync_terminal(
             rows.retain(|row| *row < now.size.height);
             rows.sort_unstable();
             rows.dedup();
-            config_changed || text_assets_changed
+            if rows.is_empty() {
+                retained.drawn = Some(now);
+                return Ok(None);
+            }
+            // Extraction can be delayed while a newly created output or glyph atlas reaches the
+            // render world. If a newer payload is already waiting in the main world, make its
+            // replacement a complete image of the newest grid so rows changed by an intermediate
+            // payload cannot be lost when that payload is superseded.
+            if submissions.all_drawn() {
+                Repaint::Rows(rows)
+            } else {
+                Repaint::Full
+            }
         }
-        _ => true,
+        _ => Repaint::Full,
     };
-    if rows.is_empty() && !full {
-        retained.drawn = Some(now);
-        *repaint_rows = rows;
-        return Ok(None);
-    }
-    // Extraction can be delayed while a newly created output or glyph atlas reaches the render
-    // world. If a newer payload is already waiting in the main world, make its replacement a
-    // complete image of the newest grid so rows changed by an intermediate payload cannot be
-    // lost when that payload is superseded.
-    full |= !submissions.all_drawn();
 
     #[cfg(feature = "timings")]
     let scene_start = Instant::now();
@@ -1229,8 +1224,7 @@ fn sync_terminal(
         config,
         palette,
         raster,
-        changed: &rows,
-        full,
+        repaint,
         destination: output.id(),
         blink,
     };
@@ -1254,7 +1248,7 @@ fn sync_terminal(
         let grew = glyph_atlas.restart();
         scene = build_scene(
             SceneInput {
-                full: true,
+                repaint: Repaint::Full,
                 ..input
             },
             &mut cx,
@@ -1269,7 +1263,6 @@ fn sync_terminal(
     // An overflow is this update's alone: only a glyph that does not fit
     // later starts the atlas afresh again.
     glyph_atlas.overflowed = false;
-    *repaint_rows = rows;
     if let Some(failure) = cx.failure {
         return Err(failure.into());
     }
