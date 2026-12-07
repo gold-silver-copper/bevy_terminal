@@ -131,31 +131,30 @@ impl FontFaces {
     /// Returns the font for a face together with the weight and style to
     /// request from it.
     fn resolve(&self, face: Face) -> (&FontSource, FontWeight, FontStyle) {
-        let (bold, italic) = (face.bold(), face.italic());
-        // The chosen face, and whether it is itself bold and italic.
-        let (face, has_bold, has_italic) = match (bold, italic) {
-            (true, true) => self
+        // The font standing in for `face`, and which face it actually is.
+        let (font, actual) = match face {
+            Face::BoldItalic => self
                 .bold_italic
                 .as_ref()
-                .map(|face| (face, true, true))
-                .or_else(|| self.bold.as_ref().map(|face| (face, true, false)))
-                .or_else(|| self.italic.as_ref().map(|face| (face, false, true))),
-            (true, false) => self.bold.as_ref().map(|face| (face, true, false)),
-            (false, true) => self.italic.as_ref().map(|face| (face, false, true)),
-            (false, false) => None,
+                .map(|font| (font, Face::BoldItalic))
+                .or_else(|| self.bold.as_ref().map(|font| (font, Face::Bold)))
+                .or_else(|| self.italic.as_ref().map(|font| (font, Face::Italic))),
+            Face::Bold => self.bold.as_ref().map(|font| (font, Face::Bold)),
+            Face::Italic => self.italic.as_ref().map(|font| (font, Face::Italic)),
+            Face::Regular => None,
         }
-        .unwrap_or((&self.regular, false, false));
-        let weight = if bold && (has_bold || self.synthesize) {
+        .unwrap_or((&self.regular, Face::Regular));
+        let weight = if face.bold() && (actual.bold() || self.synthesize) {
             FontWeight::BOLD
         } else {
             FontWeight::NORMAL
         };
-        let style = if italic && (has_italic || self.synthesize) {
+        let style = if face.italic() && (actual.italic() || self.synthesize) {
             FontStyle::Italic
         } else {
             FontStyle::Normal
         };
-        (face, weight, style)
+        (font, weight, style)
     }
 }
 
@@ -567,6 +566,21 @@ mod tests {
             ..only_regular.clone()
         };
         assert_eq!(with_italic.resolve(Face::BoldItalic).0, &italic);
+        // Bold stands in for bold-italic before italic does, requesting
+        // italic from it only with synthesis.
+        let both = FontFaces {
+            bold: Some(bold.clone()),
+            italic: Some(italic.clone()),
+            ..only_regular.clone()
+        };
+        let synthesized = (&bold, FontWeight::BOLD, FontStyle::Italic);
+        assert_eq!(both.resolve(Face::BoldItalic), synthesized);
+        let exact = FontFaces {
+            synthesize: false,
+            ..both
+        };
+        let upright = (&bold, FontWeight::BOLD, FontStyle::Normal);
+        assert_eq!(exact.resolve(Face::BoldItalic), upright);
 
         let complete = FontFaces {
             regular: regular.clone(),
