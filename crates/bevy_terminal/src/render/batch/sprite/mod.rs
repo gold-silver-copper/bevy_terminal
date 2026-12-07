@@ -22,6 +22,9 @@ pub(crate) use canvas::Sprite;
 use canvas::{Canvas, Shade};
 pub(crate) use shapes::solid_block;
 
+/// Coefficient approximating a quarter circle with a cubic curve.
+const ARC_KAPPA: f64 = (std::f64::consts::SQRT_2 - 1.0) * 4.0 / 3.0;
+
 /// The grid metrics sprites are drawn with, in physical pixels.
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub(crate) struct Metrics {

@@ -675,3 +675,146 @@ fn branch_node_pairs_reach_their_edges_with_rounded_arms() {
         }
     }
 }
+
+#[test]
+fn polyline_fill_closes_but_stroke_honors_open_ends() {
+    use canvas::Path;
+    let render = |points: &[DVec2], closed, fill| {
+        let path = Path::polyline(points.iter().copied(), closed);
+        let mut canvas = Canvas::new(12, 12);
+        if fill {
+            canvas.fill_path(&path, Shade::On);
+        } else {
+            canvas.stroke_path(&path, 2.0, Shade::On);
+        }
+        canvas.finish()
+    };
+    let points = [
+        DVec2::new(2.0, 2.0),
+        DVec2::new(9.0, 6.0),
+        DVec2::new(2.0, 10.0),
+    ];
+    for closed in [false, true] {
+        for fill in [false, true] {
+            assert!(render(&[], closed, fill).is_none());
+            assert!(render(&points[..1], closed, fill).is_none());
+        }
+    }
+    assert!(render(&points, false, true) == render(&points, true, true));
+    let open = render(&points, false, false).unwrap();
+    let closed = render(&points, true, false).unwrap();
+    let at = |s: canvas::Sprite, p: IVec2| {
+        let at = p - s.offset;
+        s.alpha[(at.y as u32 * s.size.x + at.x as u32) as usize]
+    };
+    assert_eq!(
+        at(open, IVec2::new(2, 6)),
+        0,
+        "open stroke has no closing side"
+    );
+    assert!(
+        at(closed, IVec2::new(2, 6)) > 0,
+        "closed stroke has a closing side"
+    );
+}
+
+#[test]
+fn powerline_mirrors_include_the_canvas_padding() {
+    for m in [metrics(11, 21, 2), metrics(16, 9, 3), metrics(1, 5, 1)] {
+        for (original, mirror) in [
+            (0xe0b1, 0xe0b3),
+            (0xe0b4, 0xe0b6),
+            (0xe0b5, 0xe0b7),
+            (0xe0d2, 0xe0d4),
+        ] {
+            let expected = draw(original, m).map(|mut sprite| {
+                sprite.offset.x = m.cell_width as i32 - sprite.offset.x - sprite.size.x as i32;
+                for row in sprite.alpha.chunks_exact_mut(sprite.size.x as usize) {
+                    row.reverse();
+                }
+                sprite
+            });
+            assert!(draw(mirror, m) == expected, "U+{mirror:X} at {m:?}");
+        }
+    }
+    let m = metrics(16, 16, 2);
+    for codepoint in [0xe0d2, 0xe0d4] {
+        let alpha = cell_alpha(codepoint, m);
+        assert!(alpha[7 * 16..9 * 16].iter().all(|a| *a == 0));
+        assert!(alpha[..7 * 16].iter().any(|a| *a > 0));
+        assert!(alpha[9 * 16..].iter().any(|a| *a > 0));
+    }
+}
+
+#[test]
+fn powerline_caps_end_on_their_horizontal_tangents() {
+    use canvas::Path;
+    for m in [metrics(10, 18, 2), metrics(5, 13, 1), metrics(13, 7, 2)] {
+        let (w, h) = m.size();
+        let r = w.min(h / 2.0);
+        let k = r * (std::f64::consts::SQRT_2 - 1.0) * 4.0 / 3.0;
+        for codepoint in [0xe0b4, 0xe0b5] {
+            let mut reference = Canvas::new(m.cell_width, m.cell_height);
+            let mut path = Path::default();
+            // The first and last cubic controls share the endpoints' y,
+            // giving horizontal tangents; the shoulder controls are vertical.
+            path.move_to(0.0, 0.0);
+            if codepoint == 0xe0b4 {
+                path.curve_to(k, 0.0, r, r - k, r, r)
+                    .line_to(r, h - r)
+                    .curve_to(r, h - r + k, k, h, 0.0, h);
+                reference.fill_path(path.close(), Shade::On);
+            } else {
+                path.line_to(1.0, 0.0)
+                    .curve_to(k, 0.0, r, r - k, r, r)
+                    .line_to(r, h - r)
+                    .curve_to(r, h - r + k, k, h, 1.0, h)
+                    .line_to(0.0, h);
+                reference.inner_stroke_path(&path, f64::from(m.box_thickness), Shade::On);
+            }
+            assert!(
+                draw(codepoint, m) == reference.finish(),
+                "U+{codepoint:X} at {m:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn braille_dots_form_a_bounded_grid_in_unicode_order() {
+    for (w, h) in [(1, 3), (2, 4), (8, 10), (11, 21), (13, 40), (20, 17)] {
+        let m = metrics(w, h, 1);
+        let dots = std::array::from_fn::<_, 8, _>(|i| draw(0x2800 | 1 << i, m));
+        if w < 2 || h < 4 {
+            assert!(dots.iter().all(Option::is_none));
+            continue;
+        }
+        let dots = dots.map(Option::unwrap);
+        let size = dots[0].size;
+        let origin = dots[0].offset;
+        let dx = dots[3].offset.x - origin.x;
+        let dy = dots[1].offset.y - origin.y;
+        assert_eq!(size.x, size.y);
+        assert!(dx >= size.x as i32 && dy >= size.y as i32);
+        for (dot, (col, row)) in dots.iter().zip([
+            (0, 0),
+            (0, 1),
+            (0, 2),
+            (1, 0),
+            (1, 1),
+            (1, 2),
+            (0, 3),
+            (1, 3),
+        ]) {
+            assert_eq!(dot.size, size);
+            assert_eq!(dot.offset, origin + IVec2::new(dx * col, dy * row));
+            assert!(dot.offset.cmpge(IVec2::ZERO).all());
+            assert!(
+                (dot.offset + size.as_ivec2())
+                    .cmple(IVec2::new(w as i32, h as i32))
+                    .all(),
+                "dot exceeds cell at {m:?}"
+            );
+        }
+    }
+}

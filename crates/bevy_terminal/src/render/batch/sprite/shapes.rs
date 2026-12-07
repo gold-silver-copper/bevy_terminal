@@ -4,7 +4,7 @@
 
 use super::box_drawing::{Style, arc, diagonal, lines};
 use super::canvas::{Canvas, Path, Shade};
-use super::{Corner, Edge, Horizontal, Metrics, Vertical, fill_grid, grid_cell};
+use super::{ARC_KAPPA, Corner, Edge, Horizontal, Metrics, Vertical, fill_grid, grid_cell};
 use bevy::math::DVec2;
 
 /// A block of `width` × `height` cell fractions aligned in the cell.
@@ -134,28 +134,20 @@ pub(super) fn corner_triangle_shade(
     canvas.triangle(corner_triangle(metrics, corner), shade);
 }
 
-fn corner_triangle_outline(metrics: Metrics, canvas: &mut Canvas, corner: Corner) {
-    let [a, b, c] = corner_triangle(metrics, corner);
-    let mut path = Path::default();
-    path.move_to(a.x, a.y)
-        .line_to(b.x, b.y)
-        .line_to(c.x, c.y)
-        .close();
-    canvas.inner_stroke_path(&path, f64::from(metrics.box_thickness), Shade::On);
-}
-
 /// `◢◣◤◥` and `◸◹◺◿`.
 pub(super) fn geometric(codepoint: u32, canvas: &mut Canvas, metrics: Metrics) {
-    match codepoint {
-        0x25e2 => corner_triangle_shade(metrics, canvas, Corner::BottomRight, Shade::On),
-        0x25e3 => corner_triangle_shade(metrics, canvas, Corner::BottomLeft, Shade::On),
-        0x25e4 => corner_triangle_shade(metrics, canvas, Corner::TopLeft, Shade::On),
-        0x25e5 => corner_triangle_shade(metrics, canvas, Corner::TopRight, Shade::On),
-        0x25f8 => corner_triangle_outline(metrics, canvas, Corner::TopLeft),
-        0x25f9 => corner_triangle_outline(metrics, canvas, Corner::TopRight),
-        0x25fa => corner_triangle_outline(metrics, canvas, Corner::BottomLeft),
-        // U+25FF.
-        _ => corner_triangle_outline(metrics, canvas, Corner::BottomRight),
+    use Corner::{BottomLeft, BottomRight, TopLeft, TopRight};
+    let corner = match codepoint {
+        0x25e3 | 0x25fa => BottomLeft,
+        0x25e4 | 0x25f8 => TopLeft,
+        0x25e5 | 0x25f9 => TopRight,
+        _ => BottomRight,
+    };
+    let path = Path::polyline(corner_triangle(metrics, corner), true);
+    if codepoint >= 0x25f8 {
+        canvas.inner_stroke_path(&path, f64::from(metrics.box_thickness), Shade::On);
+    } else {
+        canvas.fill_path(&path, Shade::On);
     }
 }
 
@@ -176,33 +168,23 @@ pub(super) fn braille(codepoint: u32, canvas: &mut Canvas, metrics: Metrics) {
         x_left -= 2;
         y_left -= 4;
     }
-    // Then non-zero margins.
-    if x_left >= 2 && x_margin == 0 {
-        x_margin = 1;
-        x_left -= 2;
-    }
-    if y_left >= 2 && y_margin == 0 {
-        y_margin = 1;
-        y_left -= 2;
-    }
-    // Then wider spacing.
-    if x_left >= 1 {
-        x_spacing += 1;
-        x_left -= 1;
-    }
-    if y_left >= 3 {
-        y_spacing += 1;
-        y_left -= 3;
-    }
-    // Then wider margins.
-    if x_left >= 2 {
-        x_margin += 1;
-        x_left -= 2;
-    }
-    if y_left >= 2 {
-        y_margin += 1;
-        y_left -= 2;
-    }
+    // Between dot-growth steps: establish margins, widen spacing, then margins.
+    let distribute = |left: &mut i32, margin: &mut i32, spacing: &mut i32, gaps| {
+        if *left >= 2 && *margin == 0 {
+            *margin = 1;
+            *left -= 2;
+        }
+        if *left >= gaps {
+            *spacing += 1;
+            *left -= gaps;
+        }
+        if *left >= 2 {
+            *margin += 1;
+            *left -= 2;
+        }
+    };
+    distribute(&mut x_left, &mut x_margin, &mut x_spacing, 1);
+    distribute(&mut y_left, &mut y_margin, &mut y_spacing, 3);
     // Last, larger dots.
     if x_left >= 2 && y_left >= 4 {
         w += 1;
@@ -229,80 +211,72 @@ pub(super) fn braille(codepoint: u32, canvas: &mut Canvas, metrics: Metrics) {
 
 /// The geometric Powerline glyphs, U+E0B0–E0BF, E0D2 and E0D4.
 pub(super) fn powerline(codepoint: u32, canvas: &mut Canvas, metrics: Metrics) {
+    use Corner::{BottomLeft, BottomRight, TopLeft, TopRight};
     let (w, h) = metrics.size();
     let point = DVec2::new;
     let thin = f64::from(metrics.box_thickness);
-    // Coefficient approximating a circular arc with a cubic curve.
-    let c = (std::f64::consts::SQRT_2 - 1.0) * 4.0 / 3.0;
-    let radius = w.min(h / 2.0);
     match codepoint {
-        0xe0b0 => canvas.triangle(
-            [point(0.0, 0.0), point(w, h / 2.0), point(0.0, h)],
-            Shade::On,
-        ),
-        0xe0b2 => canvas.triangle([point(w, 0.0), point(0.0, h / 2.0), point(w, h)], Shade::On),
-        0xe0b8 => canvas.triangle([point(0.0, 0.0), point(w, h), point(0.0, h)], Shade::On),
-        0xe0ba => canvas.triangle([point(w, 0.0), point(w, h), point(0.0, h)], Shade::On),
-        0xe0bc => canvas.triangle([point(0.0, 0.0), point(w, 0.0), point(0.0, h)], Shade::On),
-        0xe0be => canvas.triangle([point(0.0, 0.0), point(w, 0.0), point(w, h)], Shade::On),
+        0xe0b0..=0xe0b3 => {
+            let (base, tip) = if codepoint == 0xe0b2 {
+                (w, 0.0)
+            } else {
+                (0.0, w)
+            };
+            let filled = codepoint & 1 == 0;
+            let path = Path::polyline(
+                [point(base, 0.0), point(tip, h / 2.0), point(base, h)],
+                filled,
+            );
+            if filled {
+                canvas.fill_path(&path, Shade::On);
+            } else {
+                canvas.stroke_path(&path, thin, Shade::On);
+            }
+        }
+        0xe0b4..=0xe0b7 => {
+            let filled = codepoint & 1 == 0;
+            let radius = w.min(h / 2.0);
+            let k = radius * ARC_KAPPA;
+            let mut path = Path::default();
+            path.move_to(0.0, 0.0);
+            // Straight ends keep the open stroke's caps perpendicular.
+            let x = if filled { 0.0 } else { 1.0 };
+            if !filled {
+                path.line_to(x, 0.0);
+            }
+            path.curve_to(k, 0.0, radius, radius - k, radius, radius)
+                .line_to(radius, h - radius)
+                .curve_to(radius, h - radius + k, k, h, x, h);
+            if filled {
+                canvas.fill_path(path.close(), Shade::On);
+            } else {
+                canvas.inner_stroke_path(path.line_to(0.0, h), thin, Shade::On);
+            }
+        }
+        0xe0b8 => corner_triangle_shade(metrics, canvas, BottomLeft, Shade::On),
+        0xe0ba => corner_triangle_shade(metrics, canvas, BottomRight, Shade::On),
+        0xe0bc => corner_triangle_shade(metrics, canvas, TopLeft, Shade::On),
+        0xe0be => corner_triangle_shade(metrics, canvas, TopRight, Shade::On),
         0xe0b9 | 0xe0bf => diagonal(metrics, canvas, false),
         0xe0bb | 0xe0bd => diagonal(metrics, canvas, true),
-        0xe0b1 | 0xe0b3 => {
-            let mut path = Path::default();
-            path.move_to(0.0, 0.0).line_to(w, h / 2.0).line_to(0.0, h);
-            canvas.stroke_path(&path, thin, Shade::On);
-            if codepoint == 0xe0b3 {
-                canvas.flip_horizontal();
-            }
-        }
-        0xe0b4 | 0xe0b6 => {
-            let mut path = Path::default();
-            path.move_to(0.0, 0.0)
-                .curve_to(radius * c, 0.0, radius, radius - radius * c, radius, radius)
-                .line_to(radius, h - radius)
-                .curve_to(radius, h - radius + radius * c, radius * c, h, 0.0, h)
-                .close();
-            canvas.fill_path(&path, Shade::On);
-            if codepoint == 0xe0b6 {
-                canvas.flip_horizontal();
-            }
-        }
-        0xe0b5 | 0xe0b7 => {
-            // Straight ends keep the offset stroke's caps perpendicular.
-            let mut path = Path::default();
-            path.move_to(0.0, 0.0)
-                .line_to(1.0, 0.0)
-                .curve_to(radius * c, 0.0, radius, radius - radius * c, radius, radius)
-                .line_to(radius, h - radius)
-                .curve_to(radius, h - radius + radius * c, radius * c, h, 1.0, h)
-                .line_to(0.0, h);
-            canvas.inner_stroke_path(&path, f64::from(metrics.box_thickness), Shade::On);
-            if codepoint == 0xe0b7 {
-                canvas.flip_horizontal();
-            }
-        }
         // U+E0D2 and U+E0D4.
         _ => {
-            let thick = f64::from(metrics.box_thickness);
-            let mut top = Path::default();
-            top.move_to(0.0, 0.0)
-                .line_to(w, 0.0)
-                .line_to(w / 2.0, h / 2.0 - thick / 2.0)
-                .line_to(0.0, h / 2.0 - thick / 2.0)
-                .close();
-            canvas.fill_path(&top, Shade::On);
-            let mut bottom = Path::default();
-            bottom
-                .move_to(0.0, h)
-                .line_to(w, h)
-                .line_to(w / 2.0, h / 2.0 + thick / 2.0)
-                .line_to(0.0, h / 2.0 + thick / 2.0)
-                .close();
-            canvas.fill_path(&bottom, Shade::On);
-            if codepoint == 0xe0d4 {
-                canvas.flip_horizontal();
+            for (edge, mid) in [(0.0, h / 2.0 - thin / 2.0), (h, h / 2.0 + thin / 2.0)] {
+                let path = Path::polyline(
+                    [
+                        point(0.0, edge),
+                        point(w, edge),
+                        point(w / 2.0, mid),
+                        point(0.0, mid),
+                    ],
+                    true,
+                );
+                canvas.fill_path(&path, Shade::On);
             }
         }
+    }
+    if matches!(codepoint, 0xe0b3 | 0xe0b6 | 0xe0b7 | 0xe0d4) {
+        canvas.flip_horizontal();
     }
 }
 

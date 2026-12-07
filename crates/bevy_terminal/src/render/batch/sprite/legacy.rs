@@ -5,7 +5,7 @@
 use super::box_drawing::{Style, diagonal, lines};
 use super::canvas::{Canvas, Path, Shade};
 use super::shapes::{LEFT, LOWER, RIGHT, UPPER, block, corner_triangle_shade, full};
-use super::{Corner, Edge, Fraction, Horizontal, Metrics, Vertical, fill, fill_grid};
+use super::{ARC_KAPPA, Corner, Edge, Fraction, Horizontal, Metrics, Vertical, fill, fill_grid};
 use bevy::math::DVec2;
 
 /// The cells (bits row-major from the lowest, in a 2 × 4 grid) of the octants
@@ -304,12 +304,11 @@ fn smooth_mosaic(pattern: [u8; 12], canvas: &mut Canvas, metrics: Metrics) {
         (m[2], right, top),
         (m[1] && (!m[2] || !m[0]), center, top),
     ];
-    let mut path = Path::default();
-    for (_, x, y) in corners.into_iter().filter(|(on, _, _)| *on) {
-        path.line_to(x, y);
-    }
-    path.close();
-    canvas.fill_path(&path, Shade::On);
+    let points = corners
+        .into_iter()
+        .filter(|(on, _, _)| *on)
+        .map(|(_, x, y)| DVec2::new(x, y));
+    canvas.fill_path(&Path::polyline(points, true), Shade::On);
 }
 
 /// The horizontal bar between the `n`th and next eighth of the cell.
@@ -620,8 +619,7 @@ pub(super) fn ellipse_piece(
 ) -> [DVec2; 4] {
     let (width, height) = metrics.size();
     let (wdth, hght) = (width * w, height * h);
-    let c = (std::f64::consts::SQRT_2 - 1.0) * 4.0 / 3.0;
-    let (cw, ch) = (c * wdth, c * hght);
+    let (cw, ch) = (ARC_KAPPA * wdth, ARC_KAPPA * hght);
     let ht = f64::from(metrics.box_thickness) * 0.5;
     // The x of the side the quarter reaches, and of its shoulder control.
     let (side, shoulder) = match corner {
