@@ -8,7 +8,7 @@ use super::shaping::{
 use super::sprite::{self, sprite_codepoint};
 use super::{
     BatchScene, Blend, BlinkPhases, DrawBatch, Palette, QuadInstance, RasterMetrics, ResolvedStyle,
-    TerminalRenderConfig, TerminalStats, TextContext, cell_span, cursor_should_be_visible,
+    TerminalRenderConfig, TerminalStats, TextContext, cursor_should_be_visible,
     terminal_pixel_size,
 };
 use crate::grid::TerminalGrid;
@@ -216,7 +216,7 @@ pub(super) enum PlacedInk {
     Color,
 }
 
-/// Builds the scene that repaints `changed` rows (every row when `full`).
+/// Builds the scene that repaints the rows `repaint` names.
 ///
 /// Glyph ink is not confined to its row: like Ghostty, accents, stacked marks
 /// and tall scripts overflow into the rows above and below, and only the
@@ -246,11 +246,11 @@ pub(super) fn build_scene(
         config,
         palette,
         raster,
-        changed,
-        full,
+        repaint,
         destination,
         blink,
     } = input;
+    let full = matches!(repaint, Repaint::Full);
     let size = terminal_pixel_size(grid.size(), &raster).as_vec2();
     let height = grid.size().height;
     scratch.clear();
@@ -307,10 +307,9 @@ pub(super) fn build_scene(
     };
 
     // A full scene changes every row.
-    let (changed, every_row) = if full {
-        (&[][..], 0..height)
-    } else {
-        (changed, 0..0)
+    let (changed, every_row) = match repaint {
+        Repaint::Full => (&[][..], 0..height),
+        Repaint::Rows(changed) => (changed, 0..0),
     };
     let changed = changed.iter().copied().chain(every_row);
     // Changed rows and every row their previous ink reached.
@@ -426,13 +425,10 @@ pub(super) fn build_scene(
             let Some((piece, uv)) = clipped else {
                 continue;
             };
-            // Runs are sorted and disjoint: coverage starts at the first one
-            // the piece reaches and stops past its right edge.
-            let runs = &paint.backgrounds;
-            let mut first = 0;
-            let whole = match glyph.ink {
-                PlacedInk::Solid => Some(QuadInstance::solid(piece, glyph.color, size)),
-                PlacedInk::Color => Some(QuadInstance::glyph(
+            let mut push = |quad| quads.push(glyph.texture, Blend::Alpha, quad);
+            match glyph.ink {
+                PlacedInk::Solid => push(QuadInstance::solid(piece, glyph.color, size)),
+                PlacedInk::Color => push(QuadInstance::glyph(
                     piece,
                     uv,
                     glyph.color,
@@ -440,46 +436,32 @@ pub(super) fn build_scene(
                     size,
                 )),
                 PlacedInk::Coverage => {
-                    first = runs.partition_point(|run| run.right <= piece.min.x);
-                    runs.get(first)
-                        .filter(|run| run.left <= piece.min.x && run.right >= piece.max.x)
-                        .map(|run| {
-                            let ink = Ink::Coverage {
-                                background: run.luminance,
+                    // Runs are sorted and disjoint: coverage starts at the
+                    // first one the piece reaches and stops past its right
+                    // edge. A piece inside one run is drawn as it is.
+                    let runs = &paint.backgrounds;
+                    let first = runs.partition_point(|run| run.right <= piece.min.x);
+                    for run in runs
+                        .iter()
+                        .skip(first)
+                        .take_while(|run| run.left < piece.max.x)
+                    {
+                        let ink = Ink::Coverage {
+                            background: run.luminance,
+                        };
+                        let part = if run.left <= piece.min.x && run.right >= piece.max.x {
+                            Some((piece, uv))
+                        } else {
+                            let run = Rect {
+                                min: Vec2::new(run.left, band.min.y),
+                                max: Vec2::new(run.right, band.max.y),
                             };
-                            QuadInstance::glyph(piece, uv, glyph.color, ink, size)
-                        })
-                }
-            };
-            if let Some(quad) = whole {
-                quads.push(glyph.texture, Blend::Alpha, quad);
-                continue;
-            }
-            for &BackgroundRun {
-                left,
-                right,
-                luminance: background,
-            } in runs.iter().skip(first)
-            {
-                if left >= piece.max.x {
-                    break;
-                }
-                let run = Rect {
-                    min: Vec2::new(left, band.min.y),
-                    max: Vec2::new(right, band.max.y),
-                };
-                if let Some((part, uv)) = clip_glyph_to_row(piece, uv, run) {
-                    quads.push(
-                        glyph.texture,
-                        Blend::Alpha,
-                        QuadInstance::glyph(
-                            part,
-                            uv,
-                            glyph.color,
-                            Ink::Coverage { background },
-                            size,
-                        ),
-                    );
+                            clip_glyph_to_row(piece, uv, run)
+                        };
+                        if let Some((part, uv)) = part {
+                            push(QuadInstance::glyph(part, uv, glyph.color, ink, size));
+                        }
+                    }
                 }
             }
         }
@@ -551,18 +533,26 @@ pub(super) fn build_scene(
 }
 
 /// What a scene draws: a grid with its configuration,
-/// resolved theme and raster metrics, the rows to repaint (ignored when
-/// `full`), the target texture and the blink phases.
+/// resolved theme and raster metrics, the rows to repaint, the target
+/// texture and the blink phases.
 #[derive(Clone, Copy)]
 pub(super) struct SceneInput<'a> {
     pub(super) grid: &'a TerminalGrid,
     pub(super) config: &'a TerminalRenderConfig,
     pub(super) palette: &'a Palette,
     pub(super) raster: RasterMetrics,
-    pub(super) changed: &'a [u16],
-    pub(super) full: bool,
+    pub(super) repaint: Repaint<'a>,
     pub(super) destination: AssetId<Image>,
     pub(super) blink: BlinkPhases,
+}
+
+/// The rows a scene repaints.
+#[derive(Clone, Copy)]
+pub(super) enum Repaint<'a> {
+    /// Every row, on a cleared texture.
+    Full,
+    /// These rows (and those their ink reaches), over what is drawn.
+    Rows(&'a [u16]),
 }
 
 /// Lays out the rows of one scene.
@@ -681,7 +671,8 @@ impl RowPainter<'_, '_> {
                 column += 1;
                 continue;
             }
-            let width = cell_span(cells, column);
+            // The grid clips every wide anchor's span to its row.
+            let width = usize::from(cell.occupancy().columns());
             let symbol = cell.symbol();
             if style.any(StyleFlags::HIDDEN) || self.blink.hides(style) {
                 column += width;

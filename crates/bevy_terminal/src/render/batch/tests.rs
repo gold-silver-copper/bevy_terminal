@@ -25,7 +25,6 @@ fn unsuccessful_atlas_insertion_preserves_packing_state() {
         y: 0,
         width: 8,
         height: 8,
-        scaled: None,
     };
     assert!(atlas.cache(source, &images).is_none());
     assert!(
@@ -240,6 +239,271 @@ fn failed_measurement_and_shapes_retry_after_font_registration() {
 }
 
 #[test]
+fn refined_metrics_take_the_baseline_of_the_final_cell_height() {
+    use bevy::ecs::system::SystemState;
+    let mut app = text_app();
+    let missing = app.world().resource::<Assets<Font>>().reserve_handle();
+    let mut fonts = app.world_mut().resource_mut::<Assets<Font>>();
+    let regular = fonts.add(Font::from_bytes(
+        include_bytes!("../../../assets/fonts/jetbrains-mono/JetBrainsMono-Regular.ttf").to_vec(),
+    ));
+    let bold = fonts.add(Font::from_bytes(
+        include_bytes!("../../../assets/fonts/jetbrains-mono/JetBrainsMono-Bold.ttf").to_vec(),
+    ));
+    for _ in 0..3 {
+        app.update();
+    }
+    let faces = |regular: Handle<Font>| super::super::FontFaces {
+        bold: Some(bold.clone().into()),
+        ..super::super::FontFaces::regular(regular)
+    };
+    let fixed = |font_size| TerminalSizing::Fixed {
+        cell_size: Vec2::new(12.0, 24.0),
+        font_size,
+    };
+    let mut resources = SystemState::<TextResources>::new(app.world_mut());
+    let mut text = resources.get_mut(app.world_mut()).unwrap();
+    // A fixed cell keeps its height; a font-driven one grows from one pixel.
+    let font_driven = TerminalSizing::FromFont {
+        font_size: 20.0,
+        line_height: 1.0,
+    };
+    for (sizing, grows) in [(fixed(20.0), false), (font_driven, true)] {
+        let config = TerminalRenderConfig {
+            font: faces(regular.clone()),
+            sizing,
+            ..default()
+        };
+        let requested = physical_config(resolve_metrics(&config, Some(38.4)), 1.0);
+        let mut cx = text.context();
+        let raster = refine_metrics(&config, Some(38.4), requested, &mut cx);
+        assert!(cx.failure.is_none());
+        assert_eq!(raster.cell_size.y > requested.cell_size.y, grows);
+        let layout = RunLayout {
+            config: &config,
+            raster,
+            viewport: Vec2::splat(4096.0),
+        };
+        let probe = shape_run("0", Face::Regular, layout, &mut cx).unwrap();
+        assert_eq!(raster.baseline, probe.baseline, "{sizing:?}");
+        assert!(raster.face.face_width > 0.0);
+        let again = refine_metrics(&config, Some(38.4), requested, &mut cx);
+        assert_eq!(again, raster, "refinement is deterministic");
+    }
+    // Styled faces are not measured against a regular face that failed, and
+    // nothing more is shaped once it has.
+    let config = TerminalRenderConfig {
+        font: faces(missing),
+        sizing: fixed(17.0),
+        ..default()
+    };
+    let atlases = text.font_atlas_set.len();
+    let mut cx = text.context();
+    let requested = physical_config(resolve_metrics(&config, None), 1.0);
+    let raster = refine_metrics(&config, None, requested, &mut cx);
+    assert!(cx.failure.is_some());
+    assert_eq!((raster.baseline, raster.glyph_offset), (0.0, 0.0));
+    assert_eq!(
+        text.font_atlas_set.len(),
+        atlases,
+        "the bold face was shaped"
+    );
+}
+
+#[test]
+fn stretched_runs_keep_their_box_when_drawn_from_bevys_atlas() {
+    use bevy::ecs::system::SystemState;
+    let mut app = text_app();
+    let font = app
+        .world_mut()
+        .resource_mut::<Assets<Font>>()
+        .add(Font::from_bytes(
+            include_bytes!("../../../assets/fonts/fidelity/FidelityNerdSymbols.ttf").to_vec(),
+        ));
+    for _ in 0..3 {
+        app.update();
+    }
+    let mut resources = SystemState::<TextResources>::new(app.world_mut());
+    let mut text = resources.get_mut(app.world_mut()).unwrap();
+    let geometry = |glyphs: &[CachedGlyph]| -> Vec<(Vec2, Vec2)> {
+        glyphs
+            .iter()
+            .map(|glyph| (glyph.offset, glyph.size))
+            .collect()
+    };
+    // Two stretched flames, one bitmap each, over one cell.
+    let mut shape = |cell: Vec2, atlas: &mut UnifiedGlyphAtlas| {
+        let config = TerminalRenderConfig {
+            font: super::super::FontFaces::regular(font.clone()),
+            sizing: TerminalSizing::Fixed {
+                cell_size: cell,
+                font_size: 20.0,
+            },
+            ..default()
+        };
+        let mut cx = text.context();
+        let requested = physical_config(resolve_metrics(&config, None), 1.0);
+        let raster = refine_metrics(&config, None, requested, &mut cx);
+        let (mut shapes, mut stats) = (ShapeCaches::default(), TerminalStats::default());
+        let mut context = ShapeContext {
+            layout: RunLayout {
+                config: &config,
+                raster,
+                viewport: Vec2::splat(8192.0),
+            },
+            cx: &mut cx,
+            shapes: &mut shapes,
+            atlas,
+            stats: &mut stats,
+        };
+        let run = Run {
+            text: "\u{e0c0}\u{e0c0}",
+            face: Face::Regular,
+            columns: 1,
+        };
+        let glyphs = cached_shape(&mut context, run).into_owned();
+        let hit = geometry(&cached_shape(&mut context, run));
+        assert_eq!(hit, geometry(&glyphs), "a shape cache hit keeps the box");
+        assert!(context.cx.failure.is_none() && glyphs.len() == 2);
+        glyphs
+    };
+    // Without room in the atlas the flames are drawn from Bevy's atlas in
+    // the boxes the atlas would have drawn them in.
+    let cell = Vec2::new(30.0, 40.0);
+    let mut atlas = UnifiedGlyphAtlas::default();
+    let stored = shape(cell, &mut atlas);
+    assert!(stored.iter().all(|glyph| glyph.texture == atlas.id));
+    let mut full = UnifiedGlyphAtlas {
+        cursor: UVec2::splat(GLYPH_ATLAS_SIZE / 4 - 2),
+        ..default()
+    };
+    let unstored = shape(cell, &mut full);
+    assert!(full.overflowed && full.glyphs.is_empty());
+    assert!(unstored.iter().all(|glyph| glyph.texture != full.id));
+    assert_eq!(geometry(&unstored), geometry(&stored));
+    for (unstored, stored) in unstored.iter().zip(&stored) {
+        let (a, b) = (unstored.ink, stored.ink);
+        assert!((a.left - b.left).abs() <= 2.0 && (a.right - b.right).abs() <= 2.0);
+        assert!(a.right > a.left + 4.0, "the ink is in drawn pixels: {a:?}");
+    }
+    // A box wider than the largest atlas fills its cell, and does not ask
+    // for a larger atlas.
+    let wide = Vec2::new(4200.0, 40.0);
+    let mut atlas = UnifiedGlyphAtlas::default();
+    let glyphs = shape(wide, &mut atlas);
+    assert!(!atlas.overflowed && atlas.glyphs.is_empty());
+    let left = glyphs.iter().map(|glyph| glyph.offset.x).reduce(f32::min);
+    let right = (glyphs.iter())
+        .map(|glyph| glyph.offset.x + glyph.size.x)
+        .reduce(f32::max);
+    assert_eq!((left, right), (Some(0.0), Some(wide.x)));
+    for glyph in &glyphs {
+        assert_eq!(glyph.size.y, wide.y);
+        assert!(glyph.ink.right > glyph.size.x / 2.0, "{:?}", glyph.ink);
+    }
+}
+
+#[test]
+fn stretched_glyphs_drawn_from_bevys_atlas_sample_only_their_ink() {
+    use bevy::ecs::system::SystemState;
+    let mut app = text_app();
+    let font = app
+        .world_mut()
+        .resource_mut::<Assets<Font>>()
+        .add(Font::from_bytes(
+            include_bytes!("../../../assets/fonts/fidelity/FidelityNerdSymbols.ttf").to_vec(),
+        ));
+    for _ in 0..3 {
+        app.update();
+    }
+    let mut resources = SystemState::<TextResources>::new(app.world_mut());
+    let mut text = resources.get_mut(app.world_mut()).unwrap();
+    // One stretched flame in a cell wider than the largest atlas, so it is
+    // always drawn from Bevy's atlas.
+    let config = TerminalRenderConfig {
+        font: super::super::FontFaces::regular(font),
+        sizing: TerminalSizing::Fixed {
+            cell_size: Vec2::new(4200.0, 40.0),
+            font_size: 20.0,
+        },
+        ..default()
+    };
+    let shape = |text: &mut TextResources| {
+        let mut cx = text.context();
+        let requested = physical_config(resolve_metrics(&config, None), 1.0);
+        let raster = refine_metrics(&config, None, requested, &mut cx);
+        let (mut shapes, mut stats) = (ShapeCaches::default(), TerminalStats::default());
+        let mut atlas = UnifiedGlyphAtlas::default();
+        let mut context = ShapeContext {
+            layout: RunLayout {
+                config: &config,
+                raster,
+                viewport: Vec2::splat(8192.0),
+            },
+            cx: &mut cx,
+            shapes: &mut shapes,
+            atlas: &mut atlas,
+            stats: &mut stats,
+        };
+        let run = Run {
+            text: "\u{e0c0}",
+            face: Face::Regular,
+            columns: 1,
+        };
+        let glyphs = cached_shape(&mut context, run).into_owned();
+        assert!(context.cx.failure.is_none() && atlas.glyphs.is_empty());
+        let Ok([glyph]) = <[CachedGlyph; 1]>::try_from(glyphs) else {
+            panic!("one bitmap");
+        };
+        glyph
+    };
+    // The texels the flame is drawn from, in Bevy's atlas.
+    let drawn = shape(&mut text);
+    let mut image = text.images.get_mut(drawn.texture).unwrap();
+    let atlas = Vec2::new(image.width() as f32, image.height() as f32);
+    let rect = Rect::new(
+        drawn.uv.x * atlas.x,
+        drawn.uv.y * atlas.y,
+        drawn.uv.z * atlas.x,
+        drawn.uv.w * atlas.y,
+    );
+    assert!(rect.min.x > 0.0 && rect.min.y > 0.0, "{rect:?}");
+    // Clearing its outer columns and rows pads the bitmap with transparent
+    // texels; it is measured, and so drawn, by its remaining ink only.
+    let stride = image.width() as usize;
+    let data = image.data.as_mut().unwrap();
+    let mut ink: Option<Rect> = None;
+    for y in rect.min.y as usize..rect.max.y as usize {
+        for x in rect.min.x as usize..rect.max.x as usize {
+            let alpha = &mut data[(y * stride + x) * 4 + 3];
+            if x < rect.min.x as usize + 3 || y < rect.min.y as usize + 2 {
+                *alpha = 0;
+            } else if *alpha > 0 {
+                let texel = Rect::new(x as f32, y as f32, x as f32 + 1.0, y as f32 + 1.0);
+                ink = Some(ink.map_or(texel, |ink| ink.union(texel)));
+            }
+        }
+    }
+    drop(image);
+    let ink = ink.unwrap();
+    assert!(
+        ink.min.x > rect.min.x && ink.min.y > rect.min.y,
+        "{ink:?} in {rect:?}"
+    );
+    let cropped = shape(&mut text);
+    assert_eq!(cropped.texture, drawn.texture);
+    let expected = Vec4::new(
+        ink.min.x / atlas.x,
+        ink.min.y / atlas.y,
+        ink.max.x / atlas.x,
+        ink.max.y / atlas.y,
+    );
+    assert_eq!(cropped.uv, expected, "{ink:?} in {rect:?}");
+    // The cropped ink is still stretched over the whole cell.
+    assert_eq!((cropped.offset.x, cropped.size), (0.0, drawn.size));
+}
+
+#[test]
 fn failed_advance_discards_previous_measurement_and_pending_content() {
     use bevy::ecs::system::SystemState;
     let mut app = text_app();
@@ -326,6 +590,84 @@ fn failed_advance_discards_previous_measurement_and_pending_content() {
     assert!(state.measure.raster.is_some());
     assert!(queue.scene(output_id).unwrap().clear);
     assert!(stats.shape_misses > 0);
+}
+
+/// A scene that failed to shape is not rebuilt, even when it also filled the
+/// atlas: the atlas is not restarted for it, nothing is submitted, and the
+/// next update draws.
+#[test]
+fn a_failed_scene_that_overflows_the_atlas_is_not_rebuilt() {
+    use bevy::ecs::system::SystemState;
+    let mut app = text_app();
+    let mut grid = TerminalGrid::new((2, 1));
+    write_text(&mut grid, "A");
+    let entity = app.world_mut().spawn(grid.clone()).id();
+    for _ in 0..4 {
+        app.update();
+    }
+    let config = app
+        .world()
+        .get::<TerminalRenderConfig>(entity)
+        .unwrap()
+        .clone();
+    let mut state = app
+        .world_mut()
+        .entity_mut(entity)
+        .take::<BatchMainState>()
+        .unwrap();
+    let output = state.output.id();
+    let mut queue = std::mem::take(&mut *app.world_mut().resource_mut::<SceneQueue>());
+    queue.scenes.clear();
+    let mut resources = SystemState::<TextResources>::new(app.world_mut());
+    let mut text = resources.get_mut(app.world_mut()).unwrap();
+    // "A" is shaped again from a Bevy atlas that has gone, while a sprite
+    // finds no room left in the terminal's atlas.
+    let atlases = text.font_atlas_set.values().flatten();
+    let textures: Vec<_> = atlases.map(|atlas| atlas.texture.id()).collect();
+    let removed: Vec<_> = (textures.into_iter())
+        .map(|id| (id, text.images.remove(id).unwrap()))
+        .collect();
+    assert!(!removed.is_empty());
+    state.shapes.clear();
+    let size = state.glyph_atlas.size;
+    assert!(size < GLYPH_ATLAS_SIZE, "the atlas could grow");
+    state.glyph_atlas.cursor = UVec2::new(1, size - 4);
+    state.glyph_atlas.row_height = 3;
+    grid.set_cell((1, 0), &TerminalCell::new("\u{2592}"));
+    let input = || SyncInput {
+        config: &config,
+        config_changed: false,
+        elapsed: 0.0,
+        texture_limit: 8192,
+    };
+    let mut stats = TerminalStats::default();
+    let result = sync_terminal(
+        &grid,
+        input(),
+        &mut state,
+        &mut stats,
+        &mut text,
+        &mut queue,
+    );
+    assert!(matches!(result, Err(SyncError::Shaping(_))), "{result:?}");
+    assert_eq!(state.glyph_atlas.size, size, "the atlas was not restarted");
+    assert!(!state.glyph_atlas.overflowed);
+    assert!(queue.scene(output).is_none());
+
+    state.invalidate(&mut queue);
+    for (id, image) in removed {
+        text.images.insert(id, image).unwrap();
+    }
+    let result = sync_terminal(
+        &grid,
+        input(),
+        &mut state,
+        &mut stats,
+        &mut text,
+        &mut queue,
+    );
+    assert!(matches!(result, Ok(Some(_))), "{result:?}");
+    assert!(queue.scene(output).is_some());
 }
 
 #[test]
@@ -1617,7 +1959,6 @@ fn unified_atlas_copies_each_bevy_glyph_once_and_reuses_its_uv() {
         y: 1,
         width: 1,
         height: 1,
-        scaled: None,
     };
 
     let first = atlas.cache(glyph, &images).expect("glyph should fit");
@@ -1742,6 +2083,35 @@ fn delayed_scenes_coalesce_completely_and_removed_renderers_release_state() {
             .changed_rows,
         3
     );
+    // A change that leaves every row as drawn builds no scene, even with one
+    // outstanding.
+    {
+        let mut update = grid(&mut app, entity);
+        update.set_cursor_position((1, 1));
+        update.set_cursor_position((0, 0));
+    }
+    app.update();
+    let queued = |app: &App| {
+        app.world()
+            .resource::<SceneQueue>()
+            .scenes
+            .contains_key(&target)
+    };
+    assert!(!queued(&app), "an unchanged frame is not upgraded");
+    // Once drawn, moving the cursor repaints its old and new rows alone.
+    let state = app.world().get::<BatchMainState>(entity).unwrap();
+    state.submissions.acknowledge();
+    {
+        let mut update = grid(&mut app, entity);
+        update.set_cursor_visible(true);
+        update.set_cursor_position((1, 2));
+    }
+    app.update();
+    assert!(queued(&app));
+    collect_batch_scenes(app.world_mut(), &mut pending);
+    assert!(!pending.scenes[&target].clear);
+    let stats = app.world().get::<TerminalStats>(entity).unwrap();
+    assert_eq!(stats.changed_rows, 2);
 
     for width in [8, 2, 6] {
         {
@@ -2200,6 +2570,69 @@ fn wide_symbols_are_rescaled_to_their_cells_and_ordinary_text_overflows() {
     app.update();
     let stats = *app.world().get::<TerminalStats>(entity).unwrap();
     assert_eq!((stats.shape_misses, stats.changed_rows), (0, 1), "{stats}");
+}
+
+/// Coverage is blended against each background under it: a glyph overflowing
+/// into a differently coloured cell is drawn as one piece per background,
+/// side by side, together covering it once.
+#[test]
+fn coverage_is_split_where_its_background_changes() {
+    let mut app = text_app();
+    let regular = app
+        .world_mut()
+        .resource_mut::<Assets<Font>>()
+        .add(Font::from_bytes(
+            include_bytes!("../../../assets/fonts/fidelity/FidelityWideSymbols.ttf").to_vec(),
+        ));
+    let backgrounds = [(200, 30, 30), (20, 20, 120)];
+    // The coverage quads of `∑` over a cell of each background.
+    let mut pieces = |backgrounds: [(u8, u8, u8); 2]| -> Vec<QuadInstance> {
+        let mut terminal = TerminalGrid::new((2, 1));
+        for (x, (symbol, (r, g, b))) in ["∑", " "].into_iter().zip(backgrounds).enumerate() {
+            let style = TerminalStyle::new().bg(crate::scene::TerminalColor::Rgb(r, g, b));
+            terminal.set_cell((x as u16, 0), &TerminalCell::new(symbol).with_style(style));
+        }
+        let config = TerminalRenderConfig {
+            font: super::super::FontFaces::regular(regular.clone()),
+            sizing: TerminalSizing::FitCellWidth(Vec2::new(11.0, 20.0)),
+            ..default()
+        };
+        let entity = app.world_mut().spawn((terminal, config)).id();
+        for _ in 0..6 {
+            app.update();
+        }
+        let scene = queued(app.world(), entity).unwrap();
+        (scene.instances.iter())
+            .filter(|quad| !quad.is_solid() && !quad.is_color())
+            .copied()
+            .collect()
+    };
+    let luminance = |(r, g, b)| luminance(Color::srgb_u8(r, g, b));
+    let [left, right] = pieces(backgrounds)[..] else {
+        panic!("one piece per background");
+    };
+    assert_eq!(left.rect()[2], right.rect()[0], "the pieces abut");
+    assert!(left.rect()[0] < left.rect()[2] && right.rect()[0] < right.rect()[2]);
+    for (piece, background) in [left, right].into_iter().zip(backgrounds) {
+        assert!((piece.background() - luminance(background)).abs() < 1e-6);
+    }
+    // Over one background the glyph is a single quad; the pieces cover its
+    // box and its texels, each the part of them on its side of the seam.
+    let [whole] = pieces([backgrounds[0]; 2])[..] else {
+        panic!("one piece over one background");
+    };
+    let ([x0, top, x1, bottom], [u0, v0, u1, v1]) = (whole.rect(), whole.uv());
+    assert_eq!([left.rect()[0], right.rect()[2]], [x0, x1]);
+    assert_eq!([left.uv()[0], right.uv()[2]], [u0, u1]);
+    for piece in [left, right] {
+        assert_eq!([piece.rect()[1], piece.rect()[3]], [top, bottom]);
+        assert_eq!([piece.uv()[1], piece.uv()[3]], [v0, v1]);
+    }
+    let seam = u0 + (u1 - u0) * (left.rect()[2] - x0) / (x1 - x0);
+    assert!(u0 < seam && seam < u1, "{seam} in {u0}..{u1}");
+    for u in [left.uv()[2], right.uv()[0]] {
+        assert!((u - seam).abs() < 1e-6, "{u} at the seam {seam}");
+    }
 }
 
 /// A sprite without atlas room is blank, and cached so: the overflow it

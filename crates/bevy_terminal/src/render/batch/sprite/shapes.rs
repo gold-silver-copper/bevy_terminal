@@ -2,7 +2,7 @@
 //! drawing (Ghostty's `sprite/draw/{block,geometric_shapes,braille,
 //! powerline,branch}.zig`).
 
-use super::box_drawing::{Style, arc, diagonal_falling, diagonal_rising, lines};
+use super::box_drawing::{Style, arc, diagonal, lines};
 use super::canvas::{Canvas, Path, Shade};
 use super::{Corner, Edge, Horizontal, Metrics, Vertical, fill_grid, grid_cell};
 use bevy::math::DVec2;
@@ -251,8 +251,8 @@ pub(super) fn powerline(codepoint: u32, canvas: &mut Canvas, metrics: Metrics) {
         0xe0ba => canvas.triangle([point(w, 0.0), point(w, h), point(0.0, h)], Shade::On),
         0xe0bc => canvas.triangle([point(0.0, 0.0), point(w, 0.0), point(0.0, h)], Shade::On),
         0xe0be => canvas.triangle([point(0.0, 0.0), point(w, 0.0), point(w, h)], Shade::On),
-        0xe0b9 | 0xe0bf => diagonal_falling(metrics, canvas),
-        0xe0bb | 0xe0bd => diagonal_rising(metrics, canvas),
+        0xe0b9 | 0xe0bf => diagonal(metrics, canvas, false),
+        0xe0bb | 0xe0bd => diagonal(metrics, canvas, true),
         0xe0b1 | 0xe0b3 => {
             let mut path = Path::default();
             path.move_to(0.0, 0.0).line_to(w, h / 2.0).line_to(0.0, h);
@@ -315,102 +315,86 @@ pub(super) fn powerline(codepoint: u32, canvas: &mut Canvas, metrics: Metrics) {
 /// Branch drawing, U+F5D0–F60D (git graph lines, arcs and nodes).
 pub(super) fn branch(codepoint: u32, canvas: &mut Canvas, metrics: Metrics) {
     use Corner::{BottomLeft as BL, BottomRight as BR, TopLeft as TL, TopRight as TR};
+    use Mark::{Arc, Horizontal as H, Vertical as V};
     use Style::{Light as L, None as N};
-    let horizontal = |canvas: &mut Canvas| lines(metrics, canvas, [N, L, N, L]);
-    let vertical = |canvas: &mut Canvas| lines(metrics, canvas, [L, N, L, N]);
-    let arcs = |canvas: &mut Canvas, corners: &[Corner]| {
-        for corner in corners {
-            arc(metrics, canvas, *corner);
-        }
-    };
-    match codepoint {
-        0xf5d0 => horizontal(canvas),
-        0xf5d1 => vertical(canvas),
-        0xf5d2 => fading_line(metrics, canvas, Edge::Right),
-        0xf5d3 => fading_line(metrics, canvas, Edge::Left),
-        0xf5d4 => fading_line(metrics, canvas, Edge::Bottom),
-        0xf5d5 => fading_line(metrics, canvas, Edge::Top),
-        0xf5d6 => arcs(canvas, &[BR]),
-        0xf5d7 => arcs(canvas, &[BL]),
-        0xf5d8 => arcs(canvas, &[TR]),
-        0xf5d9 => arcs(canvas, &[TL]),
-        0xf5da => {
-            vertical(canvas);
-            arcs(canvas, &[TR]);
-        }
-        0xf5db => {
-            vertical(canvas);
-            arcs(canvas, &[BR]);
-        }
-        0xf5dc => arcs(canvas, &[TR, BR]),
-        0xf5dd => {
-            vertical(canvas);
-            arcs(canvas, &[TL]);
-        }
-        0xf5de => {
-            vertical(canvas);
-            arcs(canvas, &[BL]);
-        }
-        0xf5df => arcs(canvas, &[TL, BL]),
-        0xf5e0 => {
-            arcs(canvas, &[BL]);
-            horizontal(canvas);
-        }
-        0xf5e1 => {
-            arcs(canvas, &[BR]);
-            horizontal(canvas);
-        }
-        0xf5e2 => arcs(canvas, &[BR, BL]),
-        0xf5e3 => {
-            arcs(canvas, &[TL]);
-            horizontal(canvas);
-        }
-        0xf5e4 => {
-            arcs(canvas, &[TR]);
-            horizontal(canvas);
-        }
-        0xf5e5 => arcs(canvas, &[TR, TL]),
-        0xf5e6 => {
-            vertical(canvas);
-            arcs(canvas, &[TL, TR]);
-        }
-        0xf5e7 => {
-            vertical(canvas);
-            arcs(canvas, &[BL, BR]);
-        }
-        0xf5e8 => {
-            horizontal(canvas);
-            arcs(canvas, &[BL, TL]);
-        }
-        0xf5e9 => {
-            horizontal(canvas);
-            arcs(canvas, &[TR, BR]);
-        }
-        0xf5ea => {
-            vertical(canvas);
-            arcs(canvas, &[TL, BR]);
-        }
-        0xf5eb => {
-            vertical(canvas);
-            arcs(canvas, &[TR, BL]);
-        }
-        0xf5ec => {
-            horizontal(canvas);
-            arcs(canvas, &[TL, BR]);
-        }
-        0xf5ed => {
-            horizontal(canvas);
-            arcs(canvas, &[TR, BL]);
-        }
+    // Lines and arcs, painted in this order.
+    let marks: &[Mark] = match codepoint {
+        0xf5d0 => &[H],
+        0xf5d1 => &[V],
+        0xf5d2 => return fading_line(metrics, canvas, Edge::Right),
+        0xf5d3 => return fading_line(metrics, canvas, Edge::Left),
+        0xf5d4 => return fading_line(metrics, canvas, Edge::Bottom),
+        0xf5d5 => return fading_line(metrics, canvas, Edge::Top),
+        0xf5d6 => &[Arc(BR)],
+        0xf5d7 => &[Arc(BL)],
+        0xf5d8 => &[Arc(TR)],
+        0xf5d9 => &[Arc(TL)],
+        0xf5da => &[V, Arc(TR)],
+        0xf5db => &[V, Arc(BR)],
+        0xf5dc => &[Arc(TR), Arc(BR)],
+        0xf5dd => &[V, Arc(TL)],
+        0xf5de => &[V, Arc(BL)],
+        0xf5df => &[Arc(TL), Arc(BL)],
+        0xf5e0 => &[Arc(BL), H],
+        0xf5e1 => &[Arc(BR), H],
+        0xf5e2 => &[Arc(BR), Arc(BL)],
+        0xf5e3 => &[Arc(TL), H],
+        0xf5e4 => &[Arc(TR), H],
+        0xf5e5 => &[Arc(TR), Arc(TL)],
+        0xf5e6 => &[V, Arc(TL), Arc(TR)],
+        0xf5e7 => &[V, Arc(BL), Arc(BR)],
+        0xf5e8 => &[H, Arc(BL), Arc(TL)],
+        0xf5e9 => &[H, Arc(TR), Arc(BR)],
+        0xf5ea => &[V, Arc(TL), Arc(BR)],
+        0xf5eb => &[V, Arc(TR), Arc(BL)],
+        0xf5ec => &[H, Arc(TL), Arc(BR)],
+        0xf5ed => &[H, Arc(TR), Arc(BL)],
         // Nodes U+F5EE–F60D: filled on even codepoints, with lines to the
         // edges (bits up, right, down, left from the lowest) of each pair.
         _ => {
             const EDGES: [u32; 16] = [0, 2, 8, 10, 4, 1, 5, 6, 12, 3, 9, 7, 13, 14, 11, 15];
             let index = codepoint.saturating_sub(0xf5ee);
             let edges = EDGES.get((index / 2) as usize).copied().unwrap_or(0);
-            branch_node(metrics, canvas, edges, index.is_multiple_of(2));
+            return branch_node(metrics, canvas, edges, index.is_multiple_of(2));
+        }
+    };
+    #[cfg(test)]
+    BRANCH_MARKS.set(marks.iter().map(Mark::name).collect());
+    for mark in marks {
+        match *mark {
+            H => lines(metrics, canvas, [N, L, N, L]),
+            V => lines(metrics, canvas, [L, N, L, N]),
+            Arc(corner) => arc(metrics, canvas, corner),
         }
     }
+}
+
+/// A stroke of a branch glyph: a light line across or down the cell
+/// through its center, or a light arc joining two of its edges.
+#[derive(Clone, Copy)]
+enum Mark {
+    Horizontal,
+    Vertical,
+    Arc(Corner),
+}
+
+#[cfg(test)]
+impl Mark {
+    fn name(&self) -> String {
+        match self {
+            Self::Horizontal => "Horizontal".into(),
+            Self::Vertical => "Vertical".into(),
+            Self::Arc(corner) => format!("{corner:?}"),
+        }
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// The marks of the branch glyph last drawn on this thread, in painting
+    /// order.
+    pub(super) static BRANCH_MARKS: std::cell::RefCell<Vec<String>> =
+        const { std::cell::RefCell::new(Vec::new()) };
 }
 
 /// A circle, filled or outlined, with lines to the edges set in `edges`
@@ -472,34 +456,31 @@ fn branch_node(metrics: Metrics, canvas: &mut Canvas, edges: u32, filled: bool) 
     canvas.circle(DVec2::new(cx, cy), r, (!filled).then_some(thick));
 }
 
-/// A light line from the center line fading out towards `to`.
+/// A light line along the cell from the edge opposite `to`, where it meets
+/// its neighbour opaque, fading evenly to nothing at `to`. Opposite fades
+/// are each other's reverse; a one-pixel line cannot fade and is opaque.
 fn fading_line(metrics: Metrics, canvas: &mut Canvas, to: Edge) {
     let thick = metrics.box_thickness;
-    let (width, height) = (metrics.cell_width, metrics.cell_height);
-    let h_top = height.saturating_sub(thick) / 2;
-    let v_left = width.saturating_sub(thick) / 2;
-    let (mut color, increment) = match to {
-        Edge::Top => (0.0, 255.0 / f64::from(height)),
-        Edge::Left => (0.0, 255.0 / f64::from(width)),
-        Edge::Bottom => (255.0, -255.0 / f64::from(height)),
-        Edge::Right => (255.0, -255.0 / f64::from(width)),
+    let vertical = matches!(to, Edge::Top | Edge::Bottom);
+    let (length, across) = (metrics.cell_height, metrics.cell_width);
+    let (length, across) = if vertical {
+        (length, across)
+    } else {
+        (across, length)
     };
-    match to {
-        Edge::Top | Edge::Bottom => {
-            for y in 0..height {
-                for x in v_left..v_left + thick {
-                    canvas.pixel(x as i32, y as i32, f64::round(color) as u8);
-                }
-                color += increment;
-            }
-        }
-        Edge::Left | Edge::Right => {
-            for x in 0..width {
-                for y in h_top..h_top + thick {
-                    canvas.pixel(x as i32, y as i32, f64::round(color) as u8);
-                }
-                color += increment;
-            }
+    let side = across.saturating_sub(thick) / 2;
+    // Steps from the opaque end to the faded one; a one-pixel line is all
+    // opaque end.
+    let steps = f64::from(length.saturating_sub(1).max(1));
+    for along in 0..length {
+        let from_opaque = match to {
+            Edge::Top | Edge::Left => length - 1 - along,
+            Edge::Bottom | Edge::Right => along,
+        };
+        let alpha = 255.0 - 255.0 * f64::from(from_opaque) / steps;
+        for at in side..side + thick {
+            let (x, y) = if vertical { (at, along) } else { (along, at) };
+            canvas.pixel(x as i32, y as i32, alpha.round() as u8);
         }
     }
 }

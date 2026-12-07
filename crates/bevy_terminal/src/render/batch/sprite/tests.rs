@@ -336,3 +336,185 @@ fn legacy_medium_shades_match_the_medium_shade() {
         }
     }
 }
+
+/// Which of the cell's four corner pixels hold ink, clockwise from the top
+/// left.
+fn inked_corners(codepoint: u32, metrics: Metrics) -> [bool; 4] {
+    let (width, height) = (metrics.cell_width as usize, metrics.cell_height as usize);
+    let cell = cell_alpha(codepoint, metrics);
+    let corners = [0, width - 1, width * height - 1, width * (height - 1)];
+    corners.map(|index| cell[index] > 0)
+}
+
+#[test]
+fn corner_blocks_and_diagonals_point_their_own_way() {
+    for metrics in [metrics(8, 16, 1), metrics(13, 25, 2), metrics(20, 9, 1)] {
+        // An edge with an end leaves only the opposite corner blank.
+        assert_eq!(inked_corners(0x1fb7c, metrics), [true, false, true, true]);
+        assert_eq!(inked_corners(0x1fb7d, metrics), [true, true, false, true]);
+        assert_eq!(inked_corners(0x1fb7e, metrics), [true, true, true, false]);
+        assert_eq!(inked_corners(0x1fb7f, metrics), [false, true, true, true]);
+        // `╱` and `╲` run between opposite corners, and `╳` is both.
+        assert_eq!(inked_corners(0x2571, metrics), [false, true, false, true]);
+        assert_eq!(inked_corners(0x2572, metrics), [true, false, true, false]);
+        assert_eq!(inked_corners(0x2573, metrics), [true; 4]);
+    }
+}
+
+#[test]
+fn fades_are_opaque_where_they_connect_and_reverse_each_other() {
+    for (width, height, thickness) in [(8, 16, 1), (13, 25, 2), (9, 1, 1), (1, 7, 1), (1, 1, 1)] {
+        let metrics = metrics(width, height, thickness);
+        // The alphas along each line across the cell, from the top or left.
+        let profiles = |codepoint, vertical| -> Vec<Vec<u8>> {
+            let cell = cell_alpha(codepoint, metrics);
+            let (length, across) = if vertical {
+                (height, width)
+            } else {
+                (width, height)
+            };
+            let line = |offset| -> Vec<u8> {
+                let at = |along| {
+                    if vertical {
+                        (offset, along)
+                    } else {
+                        (along, offset)
+                    }
+                };
+                (0..length)
+                    .map(at)
+                    .map(|(x, y)| cell[(y * width + x) as usize])
+                    .collect()
+            };
+            (0..across).map(line).collect()
+        };
+        // Towards the top and the bottom, then the left and the right.
+        for (start, end, vertical) in [(0xf5d5, 0xf5d4, true), (0xf5d3, 0xf5d2, false)] {
+            let lines = profiles(start, vertical);
+            let side = (lines.len() as u32).saturating_sub(thickness) / 2;
+            let band = side as usize..(side + thickness) as usize;
+            let fading = lines[band.start].clone();
+            let label = format!("U+{start:04X} at {width}x{height}: {fading:?}");
+            // An even ramp from transparent to opaque where it connects.
+            let steps = fading.len().saturating_sub(1);
+            for (along, &alpha) in fading.iter().enumerate() {
+                let even = if steps == 0 {
+                    255.0
+                } else {
+                    255.0 * along as f64 / steps as f64
+                };
+                assert!(
+                    (f64::from(alpha) - even).abs() <= 1.0,
+                    "{along}: {alpha} vs {even}: {label}"
+                );
+            }
+            assert_eq!(
+                fading.last(),
+                Some(&255),
+                "opaque where it connects: {label}"
+            );
+            if steps > 0 {
+                assert_eq!(fading[0], 0, "{label}");
+            }
+            // The whole stroke width carries it, and nothing beside it.
+            for (offset, line) in lines.iter().enumerate() {
+                if band.contains(&offset) {
+                    assert_eq!(line, &fading, "line {offset}: {label}");
+                } else {
+                    assert!(line.iter().all(|&alpha| alpha == 0), "{offset}: {label}");
+                }
+            }
+            let mut reversed = profiles(end, vertical);
+            reversed.iter_mut().for_each(|line| line.reverse());
+            assert_eq!(lines, reversed, "{label}");
+        }
+    }
+}
+
+#[test]
+fn sprites_without_a_line_thickness_draw_nothing() {
+    // Hatching divides its cell by the thickness.
+    for codepoint in [0x1fb98, 0x1fb99, 0x2500] {
+        assert!(draw(codepoint, metrics(8, 16, 0)).is_none());
+    }
+}
+
+#[test]
+fn branch_glyphs_draw_their_own_lines_and_arcs() {
+    // A 12x24 cell's light center lines are column 5 and row 11. Off them,
+    // only the quadrants of a glyph's arcs hold ink; the edges it reaches
+    // are those of its lines and arcs.
+    let metrics = metrics(12, 24, 1);
+    let (tl, tr, bl, br) = (1, 2, 4, 8);
+    let (across, down) = (16, 32);
+    for (codepoint, marks) in [
+        (0xf5d0, across),
+        (0xf5d1, down),
+        (0xf5d6, br),
+        (0xf5d7, bl),
+        (0xf5d8, tr),
+        (0xf5d9, tl),
+        (0xf5da, down | tr),
+        (0xf5db, down | br),
+        (0xf5dc, tr | br),
+        (0xf5dd, down | tl),
+        (0xf5de, down | bl),
+        (0xf5df, tl | bl),
+        (0xf5e0, across | bl),
+        (0xf5e1, across | br),
+        (0xf5e2, bl | br),
+        (0xf5e3, across | tl),
+        (0xf5e4, across | tr),
+        (0xf5e5, tl | tr),
+        (0xf5e6, down | tl | tr),
+        (0xf5e7, down | bl | br),
+        (0xf5e8, across | tl | bl),
+        (0xf5e9, across | tr | br),
+        (0xf5ea, down | tl | br),
+        (0xf5eb, down | tr | bl),
+        (0xf5ec, across | tl | br),
+        (0xf5ed, across | tr | bl),
+    ] {
+        let cell = cell_alpha(codepoint, metrics);
+        let inked = |x: usize, y: usize| cell[y * 12 + x] > 0;
+        let mut corners = 0;
+        for (x, y) in (0..24).flat_map(|y| (0..12).map(move |x| (x, y))) {
+            if inked(x, y) && x != 5 && y != 11 {
+                corners |= match (x < 5, y < 11) {
+                    (true, true) => tl,
+                    (false, true) => tr,
+                    (true, false) => bl,
+                    (false, false) => br,
+                };
+            }
+        }
+        let edges = [inked(5, 0), inked(11, 11), inked(5, 23), inked(0, 11)];
+        let has = |mark| marks & mark != 0;
+        let expected = [
+            has(down) || has(tl) || has(tr),
+            has(across) || has(tr) || has(br),
+            has(down) || has(bl) || has(br),
+            has(across) || has(tl) || has(bl),
+        ];
+        let label = format!("U+{codepoint:04X}");
+        assert_eq!(corners, marks & 15, "{label}");
+        assert_eq!(edges, expected, "{label}");
+    }
+    // Pixels cannot tell the order marks are painted in: the recipes paint
+    // the line after the arc in some glyphs and before it in others.
+    for (codepoint, order) in [
+        (0xf5e0, ["BottomLeft", "Horizontal"]),
+        (0xf5e1, ["BottomRight", "Horizontal"]),
+        (0xf5e3, ["TopLeft", "Horizontal"]),
+        (0xf5e4, ["TopRight", "Horizontal"]),
+        (0xf5da, ["Vertical", "TopRight"]),
+        (0xf5de, ["Vertical", "BottomLeft"]),
+    ] {
+        draw(codepoint, metrics);
+        let painted = shapes::BRANCH_MARKS.take();
+        assert_eq!(painted, order, "U+{codepoint:04X}");
+    }
+    draw(0xf5e8, metrics);
+    let painted = shapes::BRANCH_MARKS.take();
+    assert_eq!(painted, ["Horizontal", "BottomLeft", "TopLeft"]);
+}

@@ -298,13 +298,18 @@ struct UploadChunk {
     instances: usize,
 }
 
-/// Preserve scene and instance order while bounding each upload. Empty scenes
-/// still get a pass, because clearing an image does not require any instances.
-fn plan_uploads(counts: impl IntoIterator<Item = usize>, limit: usize) -> Vec<UploadChunk> {
+/// Preserve scene and instance order while bounding each upload, given each
+/// scene's instance count and whether it clears. A clearing scene gets a pass
+/// even without instances; one that neither draws nor clears (a withdrawn
+/// one) gets none.
+fn plan_uploads(scenes: impl IntoIterator<Item = (usize, bool)>, limit: usize) -> Vec<UploadChunk> {
     let limit = limit.max(1);
     let mut chunks = Vec::new();
     let mut chunk = UploadChunk::default();
-    for (scene, count) in counts.into_iter().enumerate() {
+    for (scene, (count, clear)) in scenes.into_iter().enumerate() {
+        if count == 0 && !clear {
+            continue;
+        }
         let mut start = 0;
         loop {
             if chunk.instances == limit {
@@ -438,7 +443,9 @@ pub(super) fn render_batch_scenes(
         .min(u64::from(u32::MAX))
         .min(usize::MAX as u64) as usize;
     let chunks = plan_uploads(
-        renderable.iter().map(|scene| scene.instances.len()),
+        renderable
+            .iter()
+            .map(|scene| (scene.instances.len(), scene.clear)),
         instance_limit,
     );
     instances.truncate(chunks.len());
@@ -551,13 +558,15 @@ mod upload_tests {
     use super::*;
 
     #[test]
-    fn bounded_uploads_preserve_every_instance_and_empty_scene() {
-        let counts = [3, 0, 4, 1];
+    fn bounded_uploads_preserve_every_instance_and_clearing_scene() {
+        // The last scene was withdrawn: it neither draws nor clears.
+        let scenes = [(3, true), (0, true), (4, false), (1, false), (0, false)];
+        let counts = scenes.map(|(count, _)| count);
         for limit in [1, 2, 3, 8, 16] {
-            let chunks = plan_uploads(counts, limit);
+            let chunks = plan_uploads(scenes, limit);
             let mut visited = Vec::new();
-            let mut clears = [0; 4];
-            let mut completions = [0; 4];
+            let mut clears = [0; 5];
+            let mut completions = [0; 5];
             for chunk in chunks {
                 assert!(chunk.instances <= limit);
                 for slice in chunk.slices {
@@ -581,8 +590,8 @@ mod upload_tests {
                     (3, 0)
                 ]
             );
-            assert_eq!(clears, [1; 4]);
-            assert_eq!(completions, [1; 4]);
+            assert_eq!(clears, [1, 1, 1, 1, 0]);
+            assert_eq!(completions, [1, 1, 1, 1, 0]);
         }
     }
 
@@ -591,6 +600,7 @@ mod upload_tests {
         assert_eq!(buffer_capacity(96, 100), 100);
         assert_eq!(buffer_capacity(48, 100), 64);
         assert_eq!(buffer_capacity(u64::MAX - 1, u64::MAX), u64::MAX - 1);
-        assert_eq!(plan_uploads([3, 0, 4, 1], 8).len(), 1);
+        assert_eq!(plan_uploads([(3, true), (0, true), (4, false)], 8).len(), 1);
+        assert!(plan_uploads([(0, false)], 8).is_empty());
     }
 }

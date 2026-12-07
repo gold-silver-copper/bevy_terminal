@@ -211,6 +211,10 @@ impl Canvas {
     /// leaving the others as they are. Reversed corners fill nothing.
     pub(crate) fn box_(&mut self, x0: i32, y0: i32, x1: i32, y1: i32, shade: Shade) {
         let cell = self.cell();
+        // An empty canvas has no pixels, and no dot grid to shade them by.
+        if cell.min_element() == 0 {
+            return;
+        }
         for y in y0..y1 {
             for x in x0..x1 {
                 if shade.inks(cell, x, y) {
@@ -499,6 +503,17 @@ fn stroke_outline(path: &Path, width: f64) -> Path {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn shading_an_empty_canvas_draws_nothing() {
+        for (width, height) in [(0, 8), (8, 0), (0, 0)] {
+            let mut canvas = Canvas::new(width, height);
+            for shade in [Shade::Light, Shade::Medium, Shade::Dark, Shade::On] {
+                canvas.box_(0, 0, 1, 1, shade);
+            }
+            assert!(canvas.finish().is_none());
+        }
+    }
 
     #[test]
     fn filled_polygons_have_exact_area_coverage() {

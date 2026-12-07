@@ -1,14 +1,11 @@
 //! Font measurement and effective raster geometry.
 use super::constraint::Metrics as FaceMetrics;
-use super::shaping::{RunLayout, shape_run};
+use super::shaping::{RunLayout, shape_run, text_element};
 use super::{Face, TerminalRenderConfig, TextContext};
 use crate::render::{FontFaces, TerminalSizing};
 use bevy::{
     prelude::*,
-    text::{
-        ComputedTextBlock, FontCx, LayoutCx, LetterSpacing, LineHeight, RemSize, TextElement,
-        TextPipeline,
-    },
+    text::{ComputedTextBlock, FontCx, LayoutCx, RemSize, TextPipeline},
 };
 
 /// Number of probe glyphs shaped by [`measure_advance`].
@@ -53,21 +50,12 @@ pub(in crate::render) fn measure_advance(
     };
     let probe = "0".repeat(PROBE_GLYPHS);
     let mut computed = ComputedTextBlock::default();
+    let element = text_element(&probe, &font, PROBE_FONT_SIZE);
     let measure = text_pipeline
         .create_text_measure(
             Entity::PLACEHOLDER,
             fonts,
-            std::iter::once((
-                Entity::PLACEHOLDER,
-                0,
-                TextElement::Text {
-                    text: probe.as_str(),
-                    font: &font,
-                    color: Color::WHITE,
-                    line_height: LineHeight::Px(PROBE_FONT_SIZE),
-                    letter_spacing: LetterSpacing::default(),
-                },
-            )),
+            std::iter::once((Entity::PLACEHOLDER, 0, element)),
             1.0,
             &TextLayout::new(Justify::Left, LineBreak::NoWrap),
             &mut computed,
@@ -301,12 +289,16 @@ pub(super) fn refine_metrics(
     // row, so the text box does not grow it back.
     let may_grow = matches!(config.sizing, super::super::TerminalSizing::FitCellWidth(_))
         || (font_driven && line_height >= 1.0);
-    let layout = RunLayout {
+    let base = RunLayout {
         config,
         raster,
         viewport: Vec2::splat(4096.0),
     };
-    let face_line = shape_run("0", Face::Regular, layout, cx).and_then(|run| run.face);
+    let probe = |face, raster, cx: &mut TextContext<'_>| {
+        shape_run("0", face, RunLayout { raster, ..base }, cx)
+    };
+    let mut regular_run = probe(Face::Regular, raster, cx);
+    let face_line = regular_run.as_ref().and_then(|run| run.face);
     if (may_grow || font_driven)
         && let Some(face_line) = face_line
     {
@@ -319,27 +311,28 @@ pub(super) fn refine_metrics(
     // The regular face's exact ascent, descent and advance.
     let mut regular = None;
     for _ in 0..FIT_ROUNDS {
+        // Styled faces are placed on the regular baseline: without one the
+        // text box is unmeasured. The probe's line box is as tall as the
+        // cell, so a cell grown since is probed again.
         text_box = None;
-        for face in Face::ALL {
-            let layout = RunLayout {
-                config,
-                raster,
-                viewport: Vec2::splat(4096.0),
-            };
-            if let Some(run) = shape_run("0", face, layout, cx) {
-                if face == Face::Regular {
-                    raster.baseline = run.baseline;
-                    regular = Some((run.ascent, run.descent, run.advance));
-                }
+        let run = (regular_run.take())
+            .filter(|_| raster.cell_size.y == requested_height)
+            .or_else(|| probe(Face::Regular, raster, cx));
+        let Some(run) = run else { break };
+        raster.baseline = run.baseline;
+        regular = Some((run.ascent, run.descent, run.advance));
+        let mut line_box = run.line_box;
+        for face in [Face::Bold, Face::Italic, Face::BoldItalic] {
+            if let Some(run) = probe(face, raster, cx) {
                 let shift = raster.baseline - run.baseline;
-                let line_box = GlyphBox {
+                line_box = line_box.union(GlyphBox {
                     top: run.line_box.top + shift,
                     bottom: run.line_box.bottom + shift,
-                };
-                text_box = Some(text_box.map_or(line_box, |box_| box_.union(line_box)));
+                });
             }
         }
-        let height = text_box.map_or(0.0, |box_| box_.height());
+        text_box = Some(line_box);
+        let height = line_box.height();
         if !may_grow || height <= raster.cell_size.y {
             break;
         }
@@ -388,28 +381,6 @@ pub(super) fn refine_metrics(
     raster
 }
 
-/// The inked columns of an atlas glyph (every column when the atlas has no
-/// CPU data).
-pub(super) fn inked_columns(image: &Image, rect: Rect) -> InkSpan {
-    let width = rect.size().x.max(0.0) as usize;
-    let Some(data) = image.data.as_ref() else {
-        // Unreadable pixels count as ink.
-        return InkSpan::of_columns((0..width).map(|_| true));
-    };
-    let atlas_width = image.texture_descriptor.size.width as usize;
-    let (x0, y0, y1) = (
-        rect.min.x as usize,
-        rect.min.y as usize,
-        rect.max.y as usize,
-    );
-    InkSpan::of_columns((0..width).map(|x| {
-        (y0..y1).any(|y| {
-            data.get((y * atlas_width + x0 + x) * 4 + 3)
-                .is_some_and(|alpha| *alpha > 0)
-        })
-    }))
-}
-
 /// The horizontal extent `[left, right)` of a bitmap's inked columns,
 /// relative to the bitmap; empty for a transparent bitmap.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -433,6 +404,15 @@ impl InkSpan {
             left: first as f32,
             right: last as f32 + 1.0,
         })
+    }
+
+    /// The span of a `size` bitmap whose texel at column `x`, row `y` has
+    /// the alpha `alpha(x, y)`.
+    pub(super) fn of_alpha(size: UVec2, alpha: impl Fn(usize, usize) -> Option<u8>) -> Self {
+        let (width, height) = (size.x as usize, size.y as usize);
+        Self::of_columns(
+            (0..width).map(|x| (0..height).any(|y| alpha(x, y).is_some_and(|a| a > 0))),
+        )
     }
 
     pub(super) fn is_empty(self) -> bool {

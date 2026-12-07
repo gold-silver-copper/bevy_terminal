@@ -106,7 +106,7 @@ impl TerminalTexture {
     pub const fn measured(&self) -> Option<&TerminalGeometry> {
         match &self.status {
             TerminalStatus::Ready(geometry) => Some(geometry),
-            _ => None,
+            TerminalStatus::Loading | TerminalStatus::Failed(_) => None,
         }
     }
 

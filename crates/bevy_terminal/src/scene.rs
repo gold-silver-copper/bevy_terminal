@@ -391,11 +391,7 @@ impl TerminalCell {
     /// Creates a single-column cell with the default style.
     #[must_use]
     pub fn new(symbol: &str) -> Self {
-        Self {
-            symbol: CellSymbol::new(symbol),
-            style: TerminalStyle::new(),
-            occupancy: CellOccupancy::Single,
-        }
+        Self::wide(symbol, 1)
     }
 
     /// Creates a wide anchor cell declared to span `columns` columns.

@@ -147,12 +147,12 @@ pub(super) fn draw(codepoint: u32, canvas: &mut Canvas, metrics: Metrics) {
         0x256e => arc(metrics, canvas, Corner::BottomLeft),
         0x256f => arc(metrics, canvas, Corner::TopLeft),
         0x2570 => arc(metrics, canvas, Corner::TopRight),
-        0x2571 => diagonal_rising(metrics, canvas),
-        0x2572 => diagonal_falling(metrics, canvas),
+        0x2571 => diagonal(metrics, canvas, true),
+        0x2572 => diagonal(metrics, canvas, false),
         // U+2573, the last one.
         _ => {
-            diagonal_rising(metrics, canvas);
-            diagonal_falling(metrics, canvas);
+            diagonal(metrics, canvas, true);
+            diagonal(metrics, canvas, false);
         }
     }
 }
@@ -161,159 +161,122 @@ pub(super) fn draw(codepoint: u32, canvas: &mut Canvas, metrics: Metrics) {
 /// styles, joining heavy, light and doubled strokes as Ghostty does.
 pub(super) fn lines(metrics: Metrics, canvas: &mut Canvas, [up, right, down, left]: [Style; 4]) {
     let light = metrics.box_thickness;
-    let heavy = 2 * light;
     let (width, height) = (metrics.cell_width, metrics.cell_height);
 
-    let h_light_top = height.saturating_sub(light) / 2;
-    let h_light_bottom = h_light_top.saturating_add(light);
-    let h_heavy_top = height.saturating_sub(heavy) / 2;
-    let h_heavy_bottom = h_heavy_top.saturating_add(heavy);
-    let h_double_top = h_light_top.saturating_sub(light);
-    let h_double_bottom = h_light_bottom.saturating_add(light);
-
-    let v_light_left = width.saturating_sub(light) / 2;
-    let v_light_right = v_light_left.saturating_add(light);
-    let v_heavy_left = width.saturating_sub(heavy) / 2;
-    let v_heavy_right = v_heavy_left.saturating_add(heavy);
-    let v_double_left = v_light_left.saturating_sub(light);
-    let v_double_right = v_light_right.saturating_add(light);
-
-    let up_bottom = if left == H || right == H {
-        h_heavy_bottom
-    } else if left != right || down == up {
-        if left == D || right == D {
-            h_double_bottom
-        } else {
-            h_light_bottom
-        }
-    } else if left == N && right == N {
-        h_light_bottom
-    } else {
-        h_light_top
-    };
-    let down_top = if left == H || right == H {
-        h_heavy_top
-    } else if left != right || up == down {
-        if left == D || right == D {
-            h_double_top
-        } else {
-            h_light_top
-        }
-    } else if left == N && right == N {
-        h_light_top
-    } else {
-        h_light_bottom
-    };
-    let left_right = if up == H || down == H {
-        v_heavy_right
-    } else if up != down || left == right {
-        if up == D || down == D {
-            v_double_right
-        } else {
-            v_light_right
-        }
-    } else if up == N && down == N {
-        v_light_right
-    } else {
-        v_light_left
-    };
-    let right_left = if up == H || down == H {
-        v_heavy_left
-    } else if up != down || right == left {
-        if up == D || down == D {
-            v_double_left
-        } else {
-            v_light_left
-        }
-    } else if up == N && down == N {
-        v_light_left
-    } else {
-        v_light_right
-    };
+    let (h, v) = (Band::across(height, light), Band::across(width, light));
+    let (up_bottom, down_top) = h.limits(left, right, up == down);
+    let (left_right, right_left) = v.limits(up, down, left == right);
 
     let mut rect = |x0: u32, y0: u32, x1: u32, y1: u32| {
         canvas.box_(x0 as i32, y0 as i32, x1 as i32, y1 as i32, Shade::On);
     };
     match up {
         N => {}
-        L => rect(v_light_left, 0, v_light_right, up_bottom),
-        H => rect(v_heavy_left, 0, v_heavy_right, up_bottom),
+        L => rect(v.light.0, 0, v.light.1, up_bottom),
+        H => rect(v.heavy.0, 0, v.heavy.1, up_bottom),
         D => {
-            let left_bottom = if left == D { h_light_top } else { up_bottom };
-            let right_bottom = if right == D { h_light_top } else { up_bottom };
-            rect(v_double_left, 0, v_light_left, left_bottom);
-            rect(v_light_right, 0, v_double_right, right_bottom);
+            let left_bottom = if left == D { h.light.0 } else { up_bottom };
+            let right_bottom = if right == D { h.light.0 } else { up_bottom };
+            rect(v.double.0, 0, v.light.0, left_bottom);
+            rect(v.light.1, 0, v.double.1, right_bottom);
         }
     }
     match right {
         N => {}
-        L => rect(right_left, h_light_top, width, h_light_bottom),
-        H => rect(right_left, h_heavy_top, width, h_heavy_bottom),
+        L => rect(right_left, h.light.0, width, h.light.1),
+        H => rect(right_left, h.heavy.0, width, h.heavy.1),
         D => {
-            let top_left = if up == D { v_light_right } else { right_left };
-            let bottom_left = if down == D { v_light_right } else { right_left };
-            rect(top_left, h_double_top, width, h_light_top);
-            rect(bottom_left, h_light_bottom, width, h_double_bottom);
+            let top_left = if up == D { v.light.1 } else { right_left };
+            let bottom_left = if down == D { v.light.1 } else { right_left };
+            rect(top_left, h.double.0, width, h.light.0);
+            rect(bottom_left, h.light.1, width, h.double.1);
         }
     }
     match down {
         N => {}
-        L => rect(v_light_left, down_top, v_light_right, height),
-        H => rect(v_heavy_left, down_top, v_heavy_right, height),
+        L => rect(v.light.0, down_top, v.light.1, height),
+        H => rect(v.heavy.0, down_top, v.heavy.1, height),
         D => {
-            let left_top = if left == D { h_light_bottom } else { down_top };
-            let right_top = if right == D { h_light_bottom } else { down_top };
-            rect(v_double_left, left_top, v_light_left, height);
-            rect(v_light_right, right_top, v_double_right, height);
+            let left_top = if left == D { h.light.1 } else { down_top };
+            let right_top = if right == D { h.light.1 } else { down_top };
+            rect(v.double.0, left_top, v.light.0, height);
+            rect(v.light.1, right_top, v.double.1, height);
         }
     }
     match left {
         N => {}
-        L => rect(0, h_light_top, left_right, h_light_bottom),
-        H => rect(0, h_heavy_top, left_right, h_heavy_bottom),
+        L => rect(0, h.light.0, left_right, h.light.1),
+        H => rect(0, h.heavy.0, left_right, h.heavy.1),
         D => {
-            let top_right = if up == D { v_light_left } else { left_right };
-            let bottom_right = if down == D { v_light_left } else { left_right };
-            rect(0, h_double_top, top_right, h_light_top);
-            rect(0, h_light_bottom, bottom_right, h_double_bottom);
+            let top_right = if up == D { v.light.0 } else { left_right };
+            let bottom_right = if down == D { v.light.0 } else { left_right };
+            rect(0, h.double.0, top_right, h.light.0);
+            rect(0, h.light.1, bottom_right, h.double.1);
         }
     }
 }
 
-/// The slope-preserving overshoot of a cell-spanning diagonal.
-fn overshoot(metrics: Metrics) -> DVec2 {
-    let (width, height) = (
-        f64::from(metrics.cell_width),
-        f64::from(metrics.cell_height),
-    );
-    DVec2::new((width / height).min(1.0), (height / width).min(1.0)) * 0.5
+/// The `(start, end)` edges of the light, heavy and double bands centered
+/// across one axis of the cell.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Band {
+    light: (u32, u32),
+    heavy: (u32, u32),
+    double: (u32, u32),
 }
 
-/// `╱`: from the upper right to the lower left corner.
-pub(super) fn diagonal_rising(metrics: Metrics, canvas: &mut Canvas) {
-    let (width, height) = (
-        f64::from(metrics.cell_width),
-        f64::from(metrics.cell_height),
-    );
-    let slope = overshoot(metrics);
-    canvas.line(
-        DVec2::new(width + slope.x, -slope.y),
-        DVec2::new(-slope.x, height + slope.y),
-        f64::from(metrics.box_thickness),
-        Shade::On,
-    );
+impl Band {
+    fn across(length: u32, light: u32) -> Self {
+        let light_start = length.saturating_sub(light) / 2;
+        let light_end = light_start.saturating_add(light);
+        let heavy_start = length.saturating_sub(2 * light) / 2;
+        Self {
+            light: (light_start, light_end),
+            heavy: (heavy_start, heavy_start.saturating_add(2 * light)),
+            double: (
+                light_start.saturating_sub(light),
+                light_end.saturating_add(light),
+            ),
+        }
+    }
+
+    /// Where the strokes from this band's start side and from its end side
+    /// stop, where the band holds the crossing strokes `a` and `b`; `straight`
+    /// when the two strokes have one style. They cross a heavy band; a
+    /// double or light one unless the crossing strokes are one non-absent
+    /// style and the strokes differ, which meet in the light band.
+    fn limits(self, a: Style, b: Style, straight: bool) -> (u32, u32) {
+        let far = |(start, end)| (end, start);
+        if a == H || b == H {
+            far(self.heavy)
+        } else if a != b || straight {
+            far(if a == D || b == D {
+                self.double
+            } else {
+                self.light
+            })
+        } else if a == N && b == N {
+            far(self.light)
+        } else {
+            self.light
+        }
+    }
 }
 
-/// `╲`: from the upper left to the lower right corner.
-pub(super) fn diagonal_falling(metrics: Metrics, canvas: &mut Canvas) {
+/// A cell-spanning diagonal, `╱` from the upper right to the lower left
+/// corner when `rising`, otherwise `╲` from the upper left to the lower
+/// right; both overshoot the cell along their own slope.
+pub(super) fn diagonal(metrics: Metrics, canvas: &mut Canvas, rising: bool) {
     let (width, height) = (
         f64::from(metrics.cell_width),
         f64::from(metrics.cell_height),
     );
-    let slope = overshoot(metrics);
+    let slope = DVec2::new((width / height).min(1.0), (height / width).min(1.0)) * 0.5;
+    let (top, bottom) = (width + slope.x, -slope.x);
+    let (top, bottom) = if rising { (top, bottom) } else { (bottom, top) };
     canvas.line(
-        DVec2::new(-slope.x, -slope.y),
-        DVec2::new(width + slope.x, height + slope.y),
+        DVec2::new(top, -slope.y),
+        DVec2::new(bottom, height + slope.y),
         f64::from(metrics.box_thickness),
         Shade::On,
     );
@@ -380,5 +343,70 @@ fn dashes(
             canvas.box_(start, side, end, side + thick, Shade::On);
         }
         start = end + gap;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use bevy::math::IVec2;
+
+    #[test]
+    fn strokes_stop_at_the_band_their_crossing_strokes_need() {
+        // Every edge distinct, so a wrong pick or a swapped side shows.
+        let band = Band {
+            light: (10, 11),
+            heavy: (20, 22),
+            double: (30, 33),
+        };
+        for a in [N, L, H, D] {
+            for b in [N, L, H, D] {
+                for straight in [false, true] {
+                    // Strokes cross unless they differ into one line that
+                    // continues straight across.
+                    let crosses = a != b || straight || a == N;
+                    let expected = if a == H || b == H {
+                        (22, 20)
+                    } else if !crosses {
+                        (10, 11)
+                    } else if a == D || b == D {
+                        (33, 30)
+                    } else {
+                        (11, 10)
+                    };
+                    let label = format!("{a:?} {b:?} straight {straight}");
+                    assert_eq!(band.limits(a, b, straight), expected, "{label}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn half_lines_reach_the_far_side_of_the_light_band() {
+        let metrics = Metrics {
+            cell_width: 9,
+            cell_height: 17,
+            box_thickness: 1,
+        };
+        // U+2575, U+2576, U+2577 and U+2574: the light band is column 4 and
+        // row 8, and nothing crosses it.
+        for (styles, columns, rows) in [
+            ([L, N, N, N], 4..=4, 0..=8),
+            ([N, L, N, N], 4..=8, 8..=8),
+            ([N, N, L, N], 4..=4, 8..=16),
+            ([N, N, N, L], 0..=4, 8..=8),
+        ] {
+            let mut canvas = Canvas::new(9, 17);
+            lines(metrics, &mut canvas, styles);
+            let sprite = canvas.finish().unwrap();
+            let width = sprite.size.x as usize;
+            let ink: Vec<_> = (sprite.alpha.iter().enumerate())
+                .filter(|(_, alpha)| **alpha > 0)
+                .map(|(i, _)| sprite.offset + IVec2::new((i % width) as i32, (i / width) as i32))
+                .collect();
+            let expected: Vec<_> =
+                (rows.flat_map(|y| columns.clone().map(move |x| IVec2::new(x, y)))).collect();
+            assert_eq!(ink, expected, "{styles:?}");
+        }
     }
 }

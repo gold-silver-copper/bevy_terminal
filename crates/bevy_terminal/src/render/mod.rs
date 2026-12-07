@@ -241,7 +241,7 @@ impl TerminalSizing {
     fn line_height(self) -> f32 {
         match self {
             Self::FromFont { line_height, .. } => line_height,
-            _ => 1.0,
+            Self::FitCellWidth(_) | Self::Fixed { .. } => 1.0,
         }
     }
 }
@@ -336,8 +336,6 @@ enum Face {
 }
 
 impl Face {
-    const ALL: [Self; 4] = [Self::Regular, Self::Bold, Self::Italic, Self::BoldItalic];
-
     fn of(flags: StyleFlags) -> Self {
         match (
             flags.contains(StyleFlags::BOLD),
@@ -381,16 +379,6 @@ fn pixel_rect(x: f32, y: f32, width: f32, height: f32) -> Rect {
         min: Vec2::new(x, y),
         max: Vec2::new(x + width, y + height),
     }
-}
-
-/// Returns the number of columns rendered for the cell at `column`. The
-/// grid keeps every wide anchor followed by its continuation cells, so this
-/// is its span, clipped to the row.
-fn cell_span(cells: &[TerminalCell], column: usize) -> usize {
-    let remaining = cells.len().saturating_sub(column);
-    cells.get(column).map_or(1, |cell| {
-        usize::from(cell.occupancy().columns()).min(remaining)
-    })
 }
 
 fn cursor_should_be_visible(grid: &TerminalGrid) -> bool {
@@ -694,19 +682,6 @@ mod tests {
             ..from_font.clone()
         };
         assert!((resolve_metrics(&zoomed, Some(38.4)).cell_size.x - 18.0).abs() < 1e-4);
-    }
-
-    #[test]
-    fn wide_cells_span_their_columns_within_the_row() {
-        let wide = TerminalCell::wide("界", 2);
-        let cells = [
-            wide.clone(),
-            TerminalCell::continuation_of(&wide),
-            TerminalCell::new("A"),
-        ];
-        assert_eq!(cell_span(&cells, 0), 2);
-        assert_eq!(cell_span(&cells, 2), 1);
-        assert_eq!(cell_span(&[wide], 0), 1);
     }
 
     #[test]
