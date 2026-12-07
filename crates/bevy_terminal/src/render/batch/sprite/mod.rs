@@ -152,7 +152,9 @@ pub(crate) fn is_sprite(codepoint: u32) -> bool {
             | 0xe0d2
             | 0xe0d4
             | 0xf5d0..=0xf60d
-            | 0x1fb00..=0x1fbaf
+            // U+1FB93 is unallocated.
+            | 0x1fb00..=0x1fb92
+            | 0x1fb94..=0x1fbaf
             | 0x1fbbd..=0x1fbbf
             | 0x1fbce..=0x1fbef
             | 0x1cc1b..=0x1cc1e

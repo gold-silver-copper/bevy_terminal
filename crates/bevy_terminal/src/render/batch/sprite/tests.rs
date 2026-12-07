@@ -431,6 +431,74 @@ fn fades_are_opaque_where_they_connect_and_reverse_each_other() {
     }
 }
 
+/// Each quarter-ellipse cubic runs from the top center down to its side, or
+/// from its side down to the bottom center, so the four quarters share ends.
+#[test]
+fn ellipse_pieces_trace_their_quarter_in_order() {
+    use bevy::math::DVec2;
+    use legacy::ellipse_piece;
+    // Odd, non-square cells; the piece spans 2 x 2 cells, drawn from the
+    // cell one right and two down.
+    let (metrics, piece) = (metrics(9, 17, 3), (1.0, 2.0, 2.0, 2.0));
+    let (w, h, ht) = (18.0, 34.0, 1.5);
+    let c = (std::f64::consts::SQRT_2 - 1.0) * 4.0 / 3.0;
+    let (cw, ch) = (c * w, c * h);
+    let p = |x: f64, y: f64| DVec2::new(x - 9.0, y - 34.0);
+    let top = |side, shoulder| [p(w, ht), p(shoulder, ht), p(side, h - ch), p(side, h)];
+    let bottom = |side, shoulder| {
+        let end = 2.0 * h - ht;
+        [p(side, h), p(side, h + ch), p(shoulder, end), p(w, end)]
+    };
+    let (left, right) = (ht, 2.0 * w - ht);
+    let [top_left, top_right, bottom_left, bottom_right] = [
+        (Corner::TopLeft, top(left, w - cw)),
+        (Corner::TopRight, top(right, w + cw)),
+        (Corner::BottomLeft, bottom(left, w - cw)),
+        (Corner::BottomRight, bottom(right, w + cw)),
+    ]
+    .map(|(corner, expected)| {
+        let points = ellipse_piece(metrics, piece, corner);
+        assert_eq!(points, expected, "{corner:?}");
+        points
+    });
+    // The quarters meet end to end, with matching tangents.
+    assert_eq!(top_left[0], top_right[0]);
+    assert_eq!(top_left[3], bottom_left[0]);
+    assert_eq!(top_right[3], bottom_right[0]);
+    assert_eq!(bottom_left[3], bottom_right[3]);
+    assert_eq!([top_left[2].x, bottom_left[1].x], [top_left[3].x; 2]);
+    assert_eq!([top_right[2].x, bottom_right[1].x], [top_right[3].x; 2]);
+}
+
+/// The two checkerboards are each other's negative, even in a cell too
+/// shallow for a whole checker row.
+#[test]
+fn checkerboards_are_complementary_in_shallow_cells() {
+    for (width, height) in [(40, 4), (9, 17), (8, 2)] {
+        let metrics = metrics(width, height, 1);
+        let [even, odd] = [0x1fb95, 0x1fb96].map(|codepoint| cell_alpha(codepoint, metrics));
+        let label = format!("{width}x{height}");
+        assert!(even.iter().any(|alpha| *alpha > 0), "{label}");
+        assert!(odd.iter().any(|alpha| *alpha > 0), "{label}");
+        assert!(
+            even.iter().zip(&odd).all(|(e, o)| (*e > 0) != (*o > 0)),
+            "{label}"
+        );
+    }
+}
+
+/// The unallocated U+1FB93 between two sprites is left to the font.
+#[test]
+fn the_unallocated_legacy_codepoint_is_not_a_sprite() {
+    assert!(is_sprite(0x1fb92) && is_sprite(0x1fb94));
+    assert!(!is_sprite(0x1fb93));
+    assert_eq!(sprite_codepoint("\u{1fb92}"), Some(0x1fb92));
+    assert_eq!(sprite_codepoint("\u{1fb94}"), Some(0x1fb94));
+    assert_eq!(sprite_codepoint("\u{1fb93}"), None);
+    assert_eq!(sprite_codepoint("\u{1fb92}\u{1fb94}"), None);
+    assert!(draw(0x1fb93, metrics(9, 17, 1)).is_none());
+}
+
 #[test]
 fn sprites_without_a_line_thickness_draw_nothing() {
     // Hatching divides its cell by the thickness.

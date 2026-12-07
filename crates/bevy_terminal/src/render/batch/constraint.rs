@@ -295,15 +295,14 @@ impl Constraint {
     }
 
     fn aligned_y(&self, group: GlyphSize, metrics: Metrics) -> f64 {
-        if self.size == Size::None && self.align_vertical == Align::None {
-            return group.y;
-        }
         let pad_bottom = self.pad_bottom * metrics.face_height;
         let pad_top = self.pad_top * metrics.face_height;
         let start = metrics.face_y + pad_bottom;
         let end = metrics.face_y + (metrics.face_height - group.height - pad_top);
         let center = (start + end) / 2.0;
         match self.align_vertical {
+            // Without a size rule, an axis that is not aligned is kept.
+            Align::None if self.size == Size::None => group.y,
             // Every size rule implies staying inside; a group too tall to fit
             // is centered.
             Align::None if end < start => center,
@@ -315,9 +314,6 @@ impl Constraint {
     }
 
     fn aligned_x(&self, group: GlyphSize, metrics: Metrics, width: u8) -> f64 {
-        if self.size == Size::None && self.align_horizontal == Align::None {
-            return group.x;
-        }
         // Multi-cell spans run from the first cell's left edge to the right
         // edge of the last face cell.
         let span = metrics.face_width + f64::from(width.saturating_sub(1)) * metrics.cell_width;
@@ -326,6 +322,7 @@ impl Constraint {
         let start = pad_left;
         let end = span - group.width - pad_right;
         match self.align_horizontal {
+            Align::None if self.size == Size::None => group.x,
             // The left edge wins when the group is too wide.
             Align::None => group.x.min(end).max(start),
             Align::Start => start,
@@ -382,6 +379,43 @@ mod tests {
         for width in [1, 2] {
             assert_close(x, Constraint::NONE.constrain(x, metrics(), width));
         }
+    }
+
+    #[test]
+    fn aligning_one_axis_keeps_the_other_without_a_size_rule() {
+        // Outside the face on both axes.
+        let glyph = GlyphSize {
+            width: 4.0,
+            height: 6.0,
+            x: -5.0,
+            y: 30.0,
+        };
+        let vertical = Constraint {
+            align_vertical: Align::Center,
+            ..Constraint::NONE
+        };
+        let centered_y = 0.2 + (21.12 - 6.0) / 2.0;
+        let aligned = vertical.constrain(glyph, metrics(), 1);
+        assert_close(
+            GlyphSize {
+                y: centered_y,
+                ..glyph
+            },
+            aligned,
+        );
+        let horizontal = Constraint {
+            align_horizontal: Align::Center,
+            ..Constraint::NONE
+        };
+        let centered_x = (9.6 - 4.0) / 2.0;
+        let aligned = horizontal.constrain(glyph, metrics(), 1);
+        assert_close(
+            GlyphSize {
+                x: centered_x,
+                ..glyph
+            },
+            aligned,
+        );
     }
 
     #[test]

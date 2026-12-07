@@ -130,13 +130,9 @@ impl TerminalGrid {
     /// }));
     /// ```
     pub fn iter(&self) -> impl Iterator<Item = (CellPosition, &TerminalCell)> + '_ {
-        let width = usize::from(self.size.width.max(1));
-        self.cells.iter().enumerate().map(move |(index, cell)| {
-            let position = CellPosition::new(
-                u16::try_from(index % width).unwrap_or(u16::MAX),
-                u16::try_from(index / width).unwrap_or(u16::MAX),
-            );
-            (position, cell)
+        (0..self.size.height).flat_map(move |y| {
+            let row = (0..self.size.width).zip(self.row(y));
+            row.map(move |(x, cell)| (CellPosition::new(x, y), cell))
         })
     }
 
@@ -407,6 +403,10 @@ impl TerminalGrid {
                 changed = true;
             }
         }
+        // Every row already holds what it would receive.
+        if !changed {
+            return false;
+        }
         // Rotating moves cells without cloning them; the rows that wrapped
         // around are then cleared.
         let entering = if down {
@@ -419,10 +419,8 @@ impl TerminalGrid {
         if let Some(entering) = cells.get_mut(entering) {
             entering.fill(TerminalCell::EMPTY);
         }
-        if changed {
-            self.revision = next_revision;
-        }
-        changed
+        self.revision = next_revision;
+        true
     }
 }
 
@@ -628,6 +626,14 @@ mod tests {
         assert!(grid.clear_range((0, 0), (0, 0)));
         assert_eq!(grid.cell((0, 0)).unwrap(), &TerminalCell::EMPTY);
         assert!(!grid.clear_range((0, 0), (0, 0)));
+        // A wide glyph cut by either end is cleared whole.
+        let wide = TerminalCell::wide("界", 2);
+        grid.set_cell((1, 0), &wide);
+        assert!(grid.clear_range((2, 0), (3, 0)));
+        assert_eq!(grid.row_text(0), "    ");
+        grid.set_cell((2, 1), &wide);
+        assert!(grid.clear_range((0, 1), (2, 1)));
+        assert_eq!(grid.row_text(1), "    ");
     }
 
     #[test]
@@ -665,6 +671,16 @@ mod tests {
         assert!(!grid.scroll_up(0..3, 0));
         assert!(grid.scroll_up(1..3, 5));
         assert_eq!(grid.to_string(), "  \n  \n  ");
+        // An empty region does not change; a uniform one still clears the
+        // rows entering it, and only those.
+        let revision = grid.revision();
+        assert!(!grid.scroll_down(0..3, 1));
+        assert_eq!(grid.revision(), revision);
+        fill(&mut grid, "XXXXXX", 2);
+        let revision = grid.revision();
+        assert!(grid.scroll_down(0..3, 1));
+        assert_eq!(grid.to_string(), "  \nXX\nXX");
+        assert_eq!(changed_since(&grid, revision).0, [0]);
     }
 
     #[test]
@@ -716,7 +732,17 @@ mod tests {
         assert_eq!(grid.row(1).len(), 2);
         assert!(grid.cell((2, 0)).is_none());
         assert!(grid.row(2).is_empty());
-        let positions: Vec<_> = grid.iter().map(|(position, _)| position).collect();
-        assert_eq!(positions[2], CellPosition::new(0, 1));
+        let cells: Vec<_> = grid
+            .iter()
+            .map(|(position, cell)| (position, cell.symbol()))
+            .collect();
+        let at = |x, y, symbol| (CellPosition::new(x, y), symbol);
+        assert_eq!(
+            cells,
+            [at(0, 0, "a"), at(1, 0, "b"), at(0, 1, "c"), at(1, 1, "d")]
+        );
+        for size in [(0, 3), (3, 0), (0, 0)] {
+            assert_eq!(TerminalGrid::new(size).iter().count(), 0, "{size:?}");
+        }
     }
 }

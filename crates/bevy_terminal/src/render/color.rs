@@ -1,3 +1,5 @@
+use std::sync::LazyLock;
+
 use crate::scene::TerminalColor;
 use bevy::color::{LinearRgba, Srgba};
 use bevy::prelude::Color as BevyColor;
@@ -89,22 +91,19 @@ impl Resolved {
         }
     }
 
-    fn from_srgba(srgba: Srgba) -> Self {
-        Self {
-            linear: srgba.into(),
-            srgba,
-        }
-    }
-
     /// Mixes halfway toward `background` in sRGB space, keeping the alpha.
     pub(crate) fn dim(self, background: Self) -> Self {
         let (foreground, background) = (self.srgba, background.srgba);
-        Self::from_srgba(Srgba::new(
+        let srgba = Srgba::new(
             foreground.red.mul_add(0.5, background.red * 0.5),
             foreground.green.mul_add(0.5, background.green * 0.5),
             foreground.blue.mul_add(0.5, background.blue * 0.5),
             foreground.alpha,
-        ))
+        );
+        Self {
+            linear: srgba.into(),
+            srgba,
+        }
     }
 }
 
@@ -116,9 +115,12 @@ pub(crate) struct Palette {
     pub(crate) foreground: Resolved,
     pub(crate) background: Resolved,
     indexed: [Resolved; 256],
-    /// Linear value of each 8-bit sRGB channel value, for true colours.
-    channels: [f32; 256],
 }
+
+/// Linear value of each 8-bit sRGB channel value, for true colours. It does
+/// not depend on the theme, so every palette shares it.
+static CHANNELS: LazyLock<[f32; 256]> =
+    LazyLock::new(|| std::array::from_fn(|value| Srgba::gamma_function(value as f32 / 255.0)));
 
 impl Palette {
     pub(crate) fn new(theme: &TerminalTheme) -> Self {
@@ -126,7 +128,6 @@ impl Palette {
             foreground: Resolved::new(theme.foreground),
             background: Resolved::new(theme.background),
             indexed: std::array::from_fn(|index| Resolved::new(theme.indexed(index as u8))),
-            channels: std::array::from_fn(|value| Srgba::gamma_function(value as f32 / 255.0)),
         }
     }
 
@@ -141,7 +142,7 @@ impl Palette {
                 .unwrap_or(default),
             TerminalColor::Rgb(red, green, blue) => {
                 let [r, g, b] = [red, green, blue].map(|value| {
-                    self.channels
+                    CHANNELS
                         .get(usize::from(value))
                         .copied()
                         .unwrap_or_default()

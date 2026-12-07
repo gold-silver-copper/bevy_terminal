@@ -1190,7 +1190,7 @@ mod tests {
 
     #[test]
     fn a_failed_rescale_is_not_mistaken_for_an_unmeasured_run() {
-        use super::super::metrics::{physical_config, refine_metrics, resolve_metrics};
+        use super::super::metrics::{initial, refine_metrics};
         use super::super::{TerminalPlugin, TextResources};
         use crate::render::{FontFaces, TerminalSizing};
         use bevy::ecs::system::SystemState;
@@ -1222,8 +1222,8 @@ mod tests {
         let mut resources = SystemState::<TextResources>::new(app.world_mut());
         let mut text = resources.get_mut(app.world_mut()).unwrap();
         let mut cx = text.context();
-        let requested = physical_config(resolve_metrics(&config, None), 1.0);
-        let raster = refine_metrics(&config, None, requested, &mut cx);
+        let (requested, line_height) = initial(&config, 38.4);
+        let raster = refine_metrics(&config, line_height, requested, &mut cx);
         let layout = RunLayout {
             config: &config,
             raster,

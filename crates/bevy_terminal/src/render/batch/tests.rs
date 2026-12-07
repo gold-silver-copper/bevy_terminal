@@ -160,7 +160,7 @@ fn failed_measurement_and_shapes_retry_after_font_registration() {
         },
         ..default()
     };
-    let raster = physical_config(resolve_metrics(&config, None), 1.0);
+    let (raster, line_height) = initial(&config, 38.4);
     let mut atlas = UnifiedGlyphAtlas::default();
     let mut shapes = ShapeCaches::default();
     let mut stats = TerminalStats::default();
@@ -168,7 +168,7 @@ fn failed_measurement_and_shapes_retry_after_font_registration() {
     {
         let mut text = resources.get_mut(app.world_mut()).unwrap();
         let mut cx = text.context();
-        refine_metrics(&config, None, raster, &mut cx);
+        refine_metrics(&config, line_height, raster, &mut cx);
         assert!(
             cx.failure.is_some(),
             "a probe error must invalidate measurement"
@@ -213,7 +213,7 @@ fn failed_measurement_and_shapes_retry_after_font_registration() {
     }
     let mut text = resources.get_mut(app.world_mut()).unwrap();
     let mut cx = text.context();
-    let raster = refine_metrics(&config, None, raster, &mut cx);
+    let raster = refine_metrics(&config, line_height, raster, &mut cx);
     let mut context = ShapeContext {
         layout: RunLayout {
             config: &config,
@@ -274,9 +274,9 @@ fn refined_metrics_take_the_baseline_of_the_final_cell_height() {
             sizing,
             ..default()
         };
-        let requested = physical_config(resolve_metrics(&config, Some(38.4)), 1.0);
+        let (requested, line_height) = initial(&config, 38.4);
         let mut cx = text.context();
-        let raster = refine_metrics(&config, Some(38.4), requested, &mut cx);
+        let raster = refine_metrics(&config, line_height, requested, &mut cx);
         assert!(cx.failure.is_none());
         assert_eq!(raster.cell_size.y > requested.cell_size.y, grows);
         let layout = RunLayout {
@@ -287,7 +287,7 @@ fn refined_metrics_take_the_baseline_of_the_final_cell_height() {
         let probe = shape_run("0", Face::Regular, layout, &mut cx).unwrap();
         assert_eq!(raster.baseline, probe.baseline, "{sizing:?}");
         assert!(raster.face.face_width > 0.0);
-        let again = refine_metrics(&config, Some(38.4), requested, &mut cx);
+        let again = refine_metrics(&config, line_height, requested, &mut cx);
         assert_eq!(again, raster, "refinement is deterministic");
     }
     // Styled faces are not measured against a regular face that failed, and
@@ -299,8 +299,8 @@ fn refined_metrics_take_the_baseline_of_the_final_cell_height() {
     };
     let atlases = text.font_atlas_set.len();
     let mut cx = text.context();
-    let requested = physical_config(resolve_metrics(&config, None), 1.0);
-    let raster = refine_metrics(&config, None, requested, &mut cx);
+    let (requested, line_height) = initial(&config, 38.4);
+    let raster = refine_metrics(&config, line_height, requested, &mut cx);
     assert!(cx.failure.is_some());
     assert_eq!((raster.baseline, raster.glyph_offset), (0.0, 0.0));
     assert_eq!(
@@ -308,6 +308,44 @@ fn refined_metrics_take_the_baseline_of_the_final_cell_height() {
         atlases,
         "the bold face was shaped"
     );
+}
+
+/// Text sits centered in an explicit cell wider than its advance, by whole
+/// pixels with a half pixel rounding right, and is never moved left in a
+/// cell that is not wider.
+#[test]
+fn explicit_cells_center_text_by_whole_pixels() {
+    use bevy::ecs::system::SystemState;
+    let mut app = text_app();
+    let regular = app
+        .world_mut()
+        .resource_mut::<Assets<Font>>()
+        .add(Font::from_bytes(
+            include_bytes!("../../../assets/fonts/jetbrains-mono/JetBrainsMono-Regular.ttf")
+                .to_vec(),
+        ));
+    for _ in 0..3 {
+        app.update();
+    }
+    let mut resources = SystemState::<TextResources>::new(app.world_mut());
+    let mut text = resources.get_mut(app.world_mut()).unwrap();
+    // JetBrains Mono advances 0.6 em: 12 px at 20 px.
+    for (width, face_dx) in [(10.0, 0.0), (12.0, 0.0), (15.0, 2.0), (20.0, 4.0)] {
+        let config = TerminalRenderConfig {
+            font: super::super::FontFaces::regular(regular.clone()),
+            sizing: TerminalSizing::Fixed {
+                cell_size: Vec2::new(width, 30.0),
+                font_size: 20.0,
+            },
+            ..default()
+        };
+        let (requested, line_height) = initial(&config, 38.4);
+        let mut cx = text.context();
+        let raster = refine_metrics(&config, line_height, requested, &mut cx);
+        assert!(cx.failure.is_none());
+        assert_eq!(raster.face.face_width, 12.0, "the advance");
+        assert_eq!(raster.face_dx, face_dx, "a {width} px cell");
+    }
 }
 
 #[test]
@@ -342,8 +380,8 @@ fn stretched_runs_keep_their_box_when_drawn_from_bevys_atlas() {
             ..default()
         };
         let mut cx = text.context();
-        let requested = physical_config(resolve_metrics(&config, None), 1.0);
-        let raster = refine_metrics(&config, None, requested, &mut cx);
+        let (requested, line_height) = initial(&config, 38.4);
+        let raster = refine_metrics(&config, line_height, requested, &mut cx);
         let (mut shapes, mut stats) = (ShapeCaches::default(), TerminalStats::default());
         let mut context = ShapeContext {
             layout: RunLayout {
@@ -430,8 +468,8 @@ fn stretched_glyphs_drawn_from_bevys_atlas_sample_only_their_ink() {
     };
     let shape = |text: &mut TextResources| {
         let mut cx = text.context();
-        let requested = physical_config(resolve_metrics(&config, None), 1.0);
-        let raster = refine_metrics(&config, None, requested, &mut cx);
+        let (requested, line_height) = initial(&config, 38.4);
+        let raster = refine_metrics(&config, line_height, requested, &mut cx);
         let (mut shapes, mut stats) = (ShapeCaches::default(), TerminalStats::default());
         let mut atlas = UnifiedGlyphAtlas::default();
         let mut context = ShapeContext {
@@ -1521,6 +1559,25 @@ fn grid_and_scale_helpers() {
         grid_for(Vec2::ZERO, Vec2::new(10.0, 20.0)),
         GridSize::new(1, 1)
     );
+    // Each axis on its own: alone, an infinite size has no budget and fits
+    // one cell; a measured cell's texture is one, and infinity fills it.
+    let cell = CellGeometry {
+        physical_size: Vec2::new(10.0, 20.0),
+        raster_scale: 1.0,
+        texture_limit: 100,
+    };
+    let (inf, nan, neg) = (f32::INFINITY, f32::NAN, f32::NEG_INFINITY);
+    let columns = [(55.0, 5, 5), (nan, 1, 1), (inf, 1, 10), (neg, 1, 1)];
+    let rows = [(45.0, 2, 2), (nan, 1, 1), (inf, 1, 5), (neg, 1, 1)];
+    for (x, alone_x, measured_x) in columns {
+        for (y, alone_y, measured_y) in rows {
+            let size = Vec2::new(x, y);
+            let alone = grid_for(size, cell.physical_size());
+            assert_eq!(alone, GridSize::new(alone_x, alone_y), "{size}");
+            let measured = GridSize::new(measured_x, measured_y);
+            assert_eq!(cell.grid_for(size), measured, "{size}");
+        }
+    }
 }
 
 #[test]
@@ -1808,50 +1865,140 @@ fn explicit_raster_scale_is_bounded_and_invalid_values_fall_back() {
 }
 
 #[test]
-fn physical_metrics_and_geometry_are_pixel_aligned() {
-    let physical = physical_config(
-        LogicalMetrics {
-            font_size: 17.6,
-            cell_size: Vec2::new(10.8, 19.6),
-        },
-        2.0,
-    );
-    assert_eq!(physical.cell_size, Vec2::new(22.0, 39.0));
-    assert!((physical.font_size - 35.2).abs() < 1e-4);
-
+fn geometry_snaps_to_whole_pixels() {
     assert_eq!(
         snap_geometry(pixel_rect(4.5, 9.5, 1.0, 2.0)),
         IRect::new(5, 10, 6, 12)
     );
 }
 
+/// One sizing decision: cells snap to whole physical pixels, fitted fonts
+/// fill the snapped width, and only fitted sizings measure the advance.
 #[test]
-fn font_driven_cells_refit_the_font_after_physical_pixel_rounding() {
-    let raster = physical_config(
-        LogicalMetrics {
-            font_size: 23.0,
-            cell_size: Vec2::new(11.5, 1.0),
-        },
-        1.0,
-    );
-    let from_font = TerminalRenderConfig {
-        sizing: super::super::TerminalSizing::FromFont {
-            font_size: 23.0,
-            line_height: 1.0,
-        },
-        ..default()
+fn initial_rasters_snap_cells_and_fit_fonts_to_them() {
+    // The cell, font and height policy, and how often the advance was asked.
+    let initial = |sizing, scale, advance: Result<f32, &'static str>| {
+        let mut calls = 0;
+        let raster = initial_raster(sizing, scale, || {
+            calls += 1;
+            advance
+        });
+        let raster = raster.map(|(raster, height)| (raster.cell_size, raster.font_size, height));
+        (raster, calls)
     };
-    assert_eq!(raster.cell_size.x, 12.0);
-    assert_eq!(font_size_for_cell(&from_font, Some(32.0), raster), 24.0);
+    let fixed = |cell_size, font_size| TerminalSizing::Fixed {
+        cell_size,
+        font_size,
+    };
+    let font = |font_size, line_height| TerminalSizing::FromFont {
+        font_size,
+        line_height,
+    };
+    let width = TerminalSizing::FitCellWidth;
+    let unused = Err("unused");
+    // Explicit sizes: half pixels round up; fonts are at least one logical,
+    // then one physical pixel; nothing is measured.
+    let explicit = initial(fixed(Vec2::new(10.25, 19.75), 17.5), 2.0, unused);
+    assert_eq!(explicit, (Ok((Vec2::new(21.0, 40.0), 35.0, None)), 0));
+    let small = fixed(Vec2::splat(0.1), 0.5);
+    assert_eq!(initial(small, 4.0, unused), (Ok((Vec2::ONE, 4.0, None)), 0));
+    assert_eq!(initial(small, 0.5, unused), (Ok((Vec2::ONE, 1.0, None)), 0));
+    // A 0.6 em advance, below and above scale one: the font fills the
+    // rounded width.
+    let cell = Vec2::new(11.0, 20.0);
+    for (scale, snapped) in [(0.5, Vec2::new(6.0, 10.0)), (1.5, Vec2::new(17.0, 30.0))] {
+        let fitted = (snapped, snapped.x * PROBE_FONT_SIZE / 38.4, Some(1.0));
+        assert_eq!(initial(width(cell), scale, Ok(38.4)), (Ok(fitted), 1));
+    }
+    let narrow = initial(width(Vec2::new(1.0, 20.0)), 1.0, Ok(128.0));
+    assert_eq!(narrow, (Ok((Vec2::new(1.0, 20.0), 1.0, Some(1.0))), 1));
+    // Font-driven cells: an 11.5 px half-em rounds to 12, refitting 23 px
+    // to 24; the logical width and font are at least one before scaling.
+    let refit = (Vec2::new(12.0, 1.0), 24.0, Some(1.25));
+    assert_eq!(initial(font(23.0, 1.25), 1.0, Ok(32.0)), (Ok(refit), 1));
+    let tight = (Vec2::new(6.0, 3.0), 3.0, Some(0.5));
+    assert_eq!(initial(font(0.75, 0.5), 3.0, Ok(128.0)), (Ok(tight), 1));
+    let thin = (Vec2::new(2.0, 2.0), 2.0 * PROBE_FONT_SIZE / 6.4, Some(1.0));
+    assert_eq!(initial(font(1.0, 1.0), 2.0, Ok(6.4)), (Ok(thin), 1));
+    // Failed measurement is the result.
+    for sizing in [width(cell), font(20.0, 1.0)] {
+        assert_eq!(initial(sizing, 1.0, Err("bad")), (Err("bad"), 1));
+    }
+}
 
-    let explicit = TerminalRenderConfig {
-        sizing: super::super::TerminalSizing::Fixed {
-            cell_size: Vec2::new(11.5, 20.0),
-            font_size: 23.0,
-        },
-        ..from_font
+/// The texture limit holds for the font probes rasterize, before any probe,
+/// and for the refined and the kept metrics after.
+#[test]
+fn the_texture_limit_applies_to_the_rasterized_font() {
+    use bevy::ecs::system::SystemState;
+    let mut app = text_app();
+    let grid = TerminalGrid::new((1, 1));
+    let entity = app.world_mut().spawn(grid.clone()).id();
+    for _ in 0..4 {
+        app.update();
+    }
+    let config = app.world().get::<TerminalRenderConfig>(entity).unwrap();
+    let config = config.clone();
+    let mut state = (app.world_mut().entity_mut(entity))
+        .take::<BatchMainState>()
+        .unwrap();
+    let mut queue = std::mem::take(&mut *app.world_mut().resource_mut::<SceneQueue>());
+    let mut resources = SystemState::<TextResources>::new(app.world_mut());
+    let mut text = resources.get_mut(app.world_mut()).unwrap();
+    let mut stats = TerminalStats::default();
+    // Syncs `sizing` for a planted probe advance, from fresh metrics unless
+    // they are kept.
+    let mut sync = |sizing, advance, texture_limit, keep: bool| {
+        if !keep {
+            state.measure = FontMeasurement {
+                advance: Some(advance),
+                raster: None,
+            };
+        }
+        let config = TerminalRenderConfig {
+            sizing,
+            ..config.clone()
+        };
+        let input = SyncInput {
+            config: &config,
+            config_changed: true,
+            elapsed: 0.0,
+            texture_limit,
+        };
+        let result = sync_terminal(&grid, input, &mut state, &mut stats, &mut text, &mut queue);
+        (
+            result.map(|geometry| geometry.is_some()),
+            state.measure.raster,
+        )
     };
-    assert_eq!(font_size_for_cell(&explicit, Some(32.0), raster), 23.0);
+    let too_large = Err(SyncError::Failed(TerminalFailure::TextureTooLarge));
+    let font = |font_size, line_height| TerminalSizing::FromFont {
+        font_size,
+        line_height,
+    };
+    // A half-em advance at 9 px asks for a 4.5 px cell, which rounds to 5:
+    // its fitted 10 px font is too large for 9, though 9 px was asked for.
+    let (result, raster) = sync(font(9.0, 0.1), 32.0, 9, false);
+    assert_eq!(result, too_large);
+    assert!(raster.is_none(), "rejected before any probe");
+    // 10.9 px asks for a 5.45 px cell, which rounds to 5: its 10 px font
+    // fits 10, though 10.9 px was asked for.
+    let (result, raster) = sync(font(10.9, 0.1), 32.0, 10, false);
+    assert_eq!(result, Ok(true));
+    assert_eq!(raster.map(|raster| raster.font_size), Some(10.0));
+    // Kept metrics answer to the current limit: their cell fits 9, their
+    // font does not.
+    assert!(raster.is_some_and(|raster| raster.cell_size.max_element() <= 9.0));
+    assert_eq!(sync(font(10.9, 0.1), 32.0, 9, true).0, too_large);
+    // A tiny advance fits an enormous font to a one-pixel cell.
+    let tiny = TerminalSizing::FitCellWidth(Vec2::new(0.01, 20.0));
+    let (result, raster) = sync(tiny, 0.001, 8192, false);
+    assert_eq!(result, too_large);
+    assert!(raster.is_none(), "rejected before any probe");
+    // A font that fits can grow its cell past the limit.
+    let (result, raster) = sync(font(9.0, 2.0), 32.0, 10, false);
+    assert_eq!(result, too_large);
+    assert!(raster.is_some_and(|raster| raster.cell_size.y > 10.0));
 }
 
 #[test]
@@ -2098,7 +2245,8 @@ fn delayed_scenes_coalesce_completely_and_removed_renderers_release_state() {
             .contains_key(&target)
     };
     assert!(!queued(&app), "an unchanged frame is not upgraded");
-    // Once drawn, moving the cursor repaints its old and new rows alone.
+    // Once drawn, showing the cursor elsewhere repaints its new row alone:
+    // the hidden cursor drew nothing on its old one.
     let state = app.world().get::<BatchMainState>(entity).unwrap();
     state.submissions.acknowledge();
     {
@@ -2111,7 +2259,7 @@ fn delayed_scenes_coalesce_completely_and_removed_renderers_release_state() {
     collect_batch_scenes(app.world_mut(), &mut pending);
     assert!(!pending.scenes[&target].clear);
     let stats = app.world().get::<TerminalStats>(entity).unwrap();
-    assert_eq!(stats.changed_rows, 2);
+    assert_eq!(stats.changed_rows, 1);
 
     for width in [8, 2, 6] {
         {
@@ -2205,6 +2353,161 @@ fn blink_phases_only_rebuild_blinking_content() {
     app.update();
     let stopped = *app.world().get::<TerminalStats>(entity).unwrap();
     assert_eq!(stopped.changed_rows, 1, "{stopped}");
+}
+
+#[test]
+fn only_drawn_cursor_positions_damage_rows() {
+    let mut app = timed_app();
+    let entity = app.world_mut().spawn(TerminalGrid::new((4, 3))).id();
+    for _ in 0..4 {
+        app.update();
+    }
+    drain_pending(&mut app);
+    let changed_rows = |app: &App| {
+        app.world()
+            .get::<TerminalStats>(entity)
+            .unwrap()
+            .changed_rows
+    };
+    // A hidden cursor moving as the cursor phase flips draws nothing, and
+    // the flip is still recorded.
+    advance(&mut app, 0.6);
+    grid(&mut app, entity).set_cursor_position((1, 1));
+    app.update();
+    assert!(queued(app.world(), entity).is_none());
+    assert_eq!(changed_rows(&app), 0);
+    let state = app.world().get::<BatchMainState>(entity).unwrap();
+    assert!(
+        state.retained.blink.cursor_hidden,
+        "the drawn phase is kept"
+    );
+    let revision = app.world().get::<TerminalGrid>(entity).unwrap().revision();
+    assert_eq!(state.drawn_revision(), Some(revision));
+    // Showing it on its new row repaints that row alone.
+    grid(&mut app, entity).set_cursor_visible(true);
+    app.update();
+    assert_eq!(changed_rows(&app), 1);
+    drain_pending(&mut app);
+    // Moving a shown cursor repaints the rows it leaves and enters.
+    grid(&mut app, entity).set_cursor_position((2, 2));
+    app.update();
+    assert_eq!(changed_rows(&app), 2);
+}
+
+/// Statistics describe the scene submitted: a retried scene counts once, and
+/// an update that fails after building content reports only its attempts.
+#[test]
+fn stats_count_only_the_submitted_payload() {
+    let mut app = text_app();
+    let mut terminal = TerminalGrid::new((4, 2));
+    write_text(&mut terminal, "AB");
+    let entity = app.world_mut().spawn(terminal).id();
+    for _ in 0..4 {
+        app.update();
+    }
+    drain_pending(&mut app);
+    let stats = |app: &App| *app.world().get::<TerminalStats>(entity).unwrap();
+    let status = |app: &App| {
+        let output = app.world().get::<TerminalTexture>(entity).unwrap();
+        output.status.clone()
+    };
+    let payload = |stats: TerminalStats| {
+        let TerminalStats {
+            changed_rows,
+            solid_quads,
+            glyph_quads,
+            draw_batches,
+            ..
+        } = stats;
+        [changed_rows, solid_quads, glyph_quads, draw_batches]
+    };
+
+    // A row change that overflows the atlas is rebuilt in full; only that
+    // final scene counts.
+    {
+        let mut state = app.world_mut().get_mut::<BatchMainState>(entity).unwrap();
+        let size = state.glyph_atlas.size;
+        assert!(size < GLYPH_ATLAS_SIZE, "the atlas can grow");
+        state.glyph_atlas.cursor = UVec2::new(1, size - 4);
+        state.glyph_atlas.row_height = 3;
+    }
+    grid(&mut app, entity).set_cell((0, 1), &TerminalCell::new("\u{2592}"));
+    app.update();
+    let retried = stats(&app);
+    let scene = queued(app.world(), entity).expect("the retried scene");
+    assert!(scene.clear, "the retry repaints everything");
+    assert_eq!(retried.changed_rows, 2, "{retried}");
+    let quads = retried.solid_quads + retried.glyph_quads;
+    assert_eq!(quads as usize, scene.instances.len(), "{retried}");
+    drain_pending(&mut app);
+
+    // Shaping that fails after its row was laid out submits nothing.
+    let textures: Vec<_> = (app.world().resource::<FontAtlasSet>().values().flatten())
+        .map(|atlas| atlas.texture.id())
+        .collect();
+    let mut images = app.world_mut().resource_mut::<Assets<Image>>();
+    let removed: Vec<_> = (textures.into_iter())
+        .map(|id| (id, images.remove(id).unwrap()))
+        .collect();
+    assert!(!removed.is_empty());
+    (app.world_mut().get_mut::<BatchMainState>(entity).unwrap())
+        .shapes
+        .clear();
+    grid(&mut app, entity).set_cell((2, 0), &TerminalCell::new("A"));
+    app.update();
+    assert_eq!(
+        status(&app),
+        TerminalStatus::Failed(TerminalFailure::ShapingFailed)
+    );
+    assert!(queued(app.world(), entity).is_none());
+    let failed = stats(&app);
+    assert!(
+        failed.shape_misses > 0,
+        "attempts stay observable: {failed}"
+    );
+    assert_eq!(payload(failed), [0; 4], "{failed}");
+
+    // So does an output that cannot be sized after the scene was built: its
+    // image slot is freed in the assets the update sees.
+    let mut images = app.world_mut().resource_mut::<Assets<Image>>();
+    for (id, image) in removed {
+        images.insert(id, image).unwrap();
+    }
+    grid(&mut app, entity).set_cell((3, 0), &TerminalCell::new("D"));
+    app.update();
+    assert!(matches!(status(&app), TerminalStatus::Ready(_)));
+    drain_pending(&mut app);
+    let output = app
+        .world()
+        .get::<BatchMainState>(entity)
+        .unwrap()
+        .output
+        .id();
+    let mut other = App::new();
+    other
+        .add_plugins(bevy::asset::AssetPlugin::default())
+        .init_asset::<Image>();
+    let mut stale: Vec<Handle<Image>> = Vec::new();
+    while stale.last().is_none_or(|handle| handle.id() != output) {
+        assert!(stale.len() < 4096, "the output's slot is reached");
+        let mut images = other.world_mut().resource_mut::<Assets<Image>>();
+        stale.push(images.add(Image::default()));
+    }
+    drop(stale);
+    other.update();
+    let freed = other
+        .world_mut()
+        .remove_resource::<Assets<Image>>()
+        .unwrap();
+    *app.world_mut().resource_mut::<Assets<Image>>() = freed;
+    grid(&mut app, entity).set_cell((2, 0), &TerminalCell::new("B"));
+    app.update();
+    assert_eq!(
+        status(&app),
+        TerminalStatus::Failed(TerminalFailure::OutputUnavailable)
+    );
+    let unpublished = stats(&app);
+    assert_eq!(payload(unpublished), [0; 4], "{unpublished}");
 }
 
 #[test]
@@ -2648,7 +2951,7 @@ fn sprites_without_atlas_room_are_blank_until_the_atlas_restarts() {
         },
         ..default()
     };
-    let raster = physical_config(resolve_metrics(&config, None), 1.0);
+    let (raster, _) = initial(&config, 38.4);
     let mut atlas = UnifiedGlyphAtlas {
         cursor: UVec2::new(1, GLYPH_ATLAS_SIZE - 4),
         row_height: 3,
@@ -2688,6 +2991,62 @@ fn sprites_without_atlas_room_are_blank_until_the_atlas_restarts() {
             .lookup_current(Face::Regular, "\u{2592}", 1)
             .is_some()
     );
+}
+
+/// Shaping draws single sprite codepoints over their whole cell span, and
+/// offers the unallocated U+1FB93 and multi-codepoint text to the font.
+#[test]
+fn only_single_sprite_codepoints_are_drawn_as_sprites() {
+    use bevy::ecs::system::SystemState;
+    let mut app = text_app();
+    let config = TerminalRenderConfig {
+        sizing: TerminalSizing::Fixed {
+            cell_size: Vec2::new(10.0, 20.0),
+            font_size: 16.0,
+        },
+        ..default()
+    };
+    let (raster, _) = initial(&config, 38.4);
+    let mut atlas = UnifiedGlyphAtlas::default();
+    let mut shapes = ShapeCaches::default();
+    let mut stats = TerminalStats::default();
+    let mut resources = SystemState::<TextResources>::new(app.world_mut());
+    let mut text = resources.get_mut(app.world_mut()).unwrap();
+    let mut cx = text.context();
+    let mut context = ShapeContext {
+        layout: RunLayout {
+            config: &config,
+            raster,
+            viewport: Vec2::splat(100.0),
+        },
+        cx: &mut cx,
+        shapes: &mut shapes,
+        atlas: &mut atlas,
+        stats: &mut stats,
+    };
+    for (symbol, columns) in [
+        ("\u{1fb92}", 1),
+        ("\u{1fb93}", 1),
+        ("\u{1fb94}", 2),
+        ("\u{2502}\u{2502}", 1),
+    ] {
+        let run = Run {
+            text: symbol,
+            face: Face::Regular,
+            columns,
+        };
+        drop(cached_shape(&mut context, run));
+    }
+    let cell = raster.cell_size.as_uvec2();
+    let mut sprites: Vec<_> = (atlas.glyphs.keys())
+        .filter_map(|key| match key {
+            AtlasKey::Sprite { codepoint, size } => Some((*codepoint, *size)),
+            _ => None,
+        })
+        .collect();
+    sprites.sort_by_key(|(codepoint, _)| *codepoint);
+    let wide = UVec2::new(2 * cell.x, cell.y);
+    assert_eq!(sprites, [(0x1fb92, cell), (0x1fb94, wide)]);
 }
 
 /// The renderer's components follow the grid as soon as commands apply,

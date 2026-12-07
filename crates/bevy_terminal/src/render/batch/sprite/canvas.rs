@@ -134,9 +134,8 @@ pub(crate) struct Canvas {
     width: u32,
     height: u32,
     padding: UVec2,
-    /// Margins excluded from the output, in canvas pixels per side
-    /// (left, top, right, bottom).
-    clip: [u32; 4],
+    /// Whether the output leaves out everything outside the cell.
+    clipped: bool,
     pixels: Vec<u8>,
 }
 
@@ -158,7 +157,7 @@ impl Canvas {
             width,
             height,
             padding,
-            clip: [0; 4],
+            clipped: false,
             pixels: vec![0; (size.x * size.y) as usize],
         }
     }
@@ -185,12 +184,7 @@ impl Canvas {
 
     /// Excludes everything outside the cell from the output.
     pub(crate) fn clip_to_cell(&mut self) {
-        self.clip = [
-            self.padding.x,
-            self.padding.y,
-            self.padding.x,
-            self.padding.y,
-        ];
+        self.clipped = true;
     }
 
     /// Sets one pixel (cell coordinates) to `alpha`.
@@ -238,7 +232,8 @@ impl Canvas {
                 accumulate(&mut accumulation, stride, rows, *a + offset, *b + offset);
             }
         }
-        for row in accumulation.chunks_mut(stride) {
+        // A zero-width canvas has no rows, but `chunks_mut` needs a length.
+        for row in accumulation.chunks_mut(stride.max(1)) {
             let mut sum = 0.0;
             for value in row {
                 sum += *value;
@@ -295,17 +290,18 @@ impl Canvas {
     }
 
     /// A circle of `radius`: filled, or stroked inside its edge `stroke`
-    /// pixels wide.
+    /// pixels wide. A stroke as wide as the radius leaves no hole, so the
+    /// circle is filled.
     pub(crate) fn circle(&mut self, center: DVec2, radius: f64, stroke: Option<f64>) {
         let mut path = Path::default();
         match stroke {
-            None => {
-                path.circle(center, radius);
-                self.fill_path(&path, Shade::On);
-            }
-            Some(width) => {
+            Some(width) if width < radius => {
                 path.circle(center, radius - width / 2.0);
                 self.stroke_path(&path, width, Shade::On);
+            }
+            _ => {
+                path.circle(center, radius);
+                self.fill_path(&path, Shade::On);
             }
         }
     }
@@ -323,33 +319,31 @@ impl Canvas {
         }
     }
 
+    /// Mirrors the whole padded canvas; the cell's margins are equal, so the
+    /// cell stays in place.
     pub(crate) fn flip_horizontal(&mut self) {
-        let stride = self.stride() as usize;
+        let stride = self.stride().max(1) as usize;
         for row in self.pixels.chunks_mut(stride) {
             row.reverse();
         }
-        self.clip.swap(0, 2);
     }
 
     /// The drawing, trimmed to its non-transparent pixels inside the clip.
     pub(crate) fn finish(&self) -> Option<Sprite> {
-        let (stride, rows) = (self.stride(), self.rows());
-        let [left, top, right, bottom] = self.clip;
-        let (x0, y0, x1, y1) = (
-            left,
-            top,
-            stride.saturating_sub(right),
-            rows.saturating_sub(bottom),
-        );
+        let margin = if self.clipped {
+            self.padding
+        } else {
+            UVec2::ZERO
+        };
+        let xs = margin.x..self.stride() - margin.x;
+        let ys = margin.y..self.rows() - margin.y;
         let inked = |x: u32, y: u32| self.at(x, y) != 0;
-        let columns: Vec<u32> = (x0..x1)
-            .filter(|x| (y0..y1).any(|y| inked(*x, y)))
-            .collect();
-        let rows_inked: Vec<u32> = (y0..y1)
-            .filter(|y| (x0..x1).any(|x| inked(x, *y)))
-            .collect();
-        let (&min_x, &max_x) = (columns.first()?, columns.last()?);
-        let (&min_y, &max_y) = (rows_inked.first()?, rows_inked.last()?);
+        let mut columns = xs.clone().filter(|&x| ys.clone().any(|y| inked(x, y)));
+        let min_x = columns.next()?;
+        let max_x = columns.next_back().unwrap_or(min_x);
+        let mut rows = ys.clone().filter(|&y| xs.clone().any(|x| inked(x, y)));
+        let min_y = rows.next()?;
+        let max_y = rows.next_back().unwrap_or(min_y);
         let size = UVec2::new(max_x + 1 - min_x, max_y + 1 - min_y);
         let alpha = (min_y..=max_y)
             .flat_map(|y| (min_x..=max_x).map(move |x| self.at(x, y)))
@@ -505,12 +499,14 @@ mod tests {
     use super::*;
 
     #[test]
-    fn shading_an_empty_canvas_draws_nothing() {
+    fn drawing_on_an_empty_canvas_draws_nothing() {
         for (width, height) in [(0, 8), (8, 0), (0, 0)] {
             let mut canvas = Canvas::new(width, height);
             for shade in [Shade::Light, Shade::Medium, Shade::Dark, Shade::On] {
                 canvas.box_(0, 0, 1, 1, shade);
             }
+            canvas.line(DVec2::ZERO, DVec2::splat(4.0), 2.0, Shade::On);
+            canvas.flip_horizontal();
             assert!(canvas.finish().is_none());
         }
     }
@@ -585,18 +581,60 @@ mod tests {
     }
 
     #[test]
-    fn clipping_and_flipping_keep_the_cell_frame() {
-        let mut canvas = Canvas::new(4, 4);
-        canvas.box_(-1, 0, 2, 1, Shade::On);
-        let unclipped = canvas.finish().unwrap();
-        assert_eq!(unclipped.offset, IVec2::new(-1, 0));
-        canvas.clip_to_cell();
-        assert_eq!(canvas.finish().unwrap().offset, IVec2::new(0, 0));
-        canvas.flip_horizontal();
-        let flipped = canvas.finish().unwrap();
+    fn a_stroke_that_consumes_its_circle_fills_it() {
+        let drawn = |size: u32, center: f64, radius: f64, stroke: Option<f64>| {
+            let mut canvas = Canvas::new(size, size);
+            canvas.circle(DVec2::splat(center), radius, stroke);
+            canvas.finish()
+        };
+        for (size, radius, stroke) in [(1, 0.5, 1.0), (4, 2.0, 2.0), (4, 1.5, 3.0)] {
+            let center = f64::from(size) / 2.0;
+            let filled = drawn(size, center, radius, None);
+            assert!(filled.is_some(), "radius {radius}");
+            assert_eq!(drawn(size, center, radius, Some(stroke)), filled);
+        }
+        // A thin stroke keeps its hole.
+        let ring = drawn(8, 4.0, 4.0, Some(1.0)).unwrap();
+        let middle = (4 - ring.offset.y) as u32 * ring.size.x + (4 - ring.offset.x) as u32;
+        assert_eq!(ring.alpha[middle as usize], 0);
+        assert_ne!(Some(ring), drawn(8, 4.0, 4.0, None));
+    }
+
+    #[test]
+    fn finishing_trims_to_the_ink_in_the_cell_frame() {
+        let frame = |sprite: Option<Sprite>| sprite.map(|sprite| (sprite.offset, sprite.size));
+        let mut canvas = Canvas::new(8, 4);
+        assert_eq!(frame(canvas.finish()), None, "blank");
+        canvas.pixel(5, 2, 9);
         assert_eq!(
-            (flipped.offset, flipped.size),
-            (IVec2::new(2, 0), UVec2::new(2, 1))
+            frame(canvas.finish()),
+            Some((IVec2::new(5, 2), UVec2::ONE)),
+            "a lone pixel"
         );
+        // Ink only in the margin is clipped away.
+        let mut margin = Canvas::new(8, 4);
+        margin.box_(-2, -1, 0, 0, Shade::On);
+        assert!(margin.finish().is_some());
+        margin.clip_to_cell();
+        assert_eq!(frame(margin.finish()), None, "clipped away");
+
+        // Asymmetric ink: columns -2..=0 of row 0, and column 5 of row 2.
+        // Flipping mirrors the padded 8x4 cell, so cell column x becomes 7 - x.
+        canvas.box_(-2, 0, 1, 1, Shade::On);
+        let unclipped = (IVec2::new(-2, 0), UVec2::new(8, 3));
+        let clipped = (IVec2::new(0, 0), UVec2::new(6, 3));
+        let flipped = (IVec2::new(2, 0), UVec2::new(8, 3));
+        let flipped_clipped = (IVec2::new(2, 0), UVec2::new(6, 3));
+        let mut clip_first = Canvas::new(8, 4);
+        clip_first.pixels.clone_from(&canvas.pixels);
+        clip_first.clip_to_cell();
+        assert_eq!(frame(canvas.finish()), Some(unclipped));
+        assert_eq!(frame(clip_first.finish()), Some(clipped));
+        canvas.flip_horizontal();
+        clip_first.flip_horizontal();
+        assert_eq!(frame(canvas.finish()), Some(flipped));
+        assert_eq!(frame(clip_first.finish()), Some(flipped_clipped));
+        canvas.clip_to_cell();
+        assert_eq!(canvas.finish(), clip_first.finish(), "clip after the flip");
     }
 }

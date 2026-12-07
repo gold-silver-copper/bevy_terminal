@@ -166,52 +166,42 @@ pub(super) fn lines(metrics: Metrics, canvas: &mut Canvas, [up, right, down, lef
     let (h, v) = (Band::across(height, light), Band::across(width, light));
     let (up_bottom, down_top) = h.limits(left, right, up == down);
     let (left_right, right_left) = v.limits(up, down, left == right);
-
-    let mut rect = |x0: u32, y0: u32, x1: u32, y1: u32| {
-        canvas.box_(x0 as i32, y0 as i32, x1 as i32, y1 as i32, Shade::On);
-    };
-    match up {
-        N => {}
-        L => rect(v.light.0, 0, v.light.1, up_bottom),
-        H => rect(v.heavy.0, 0, v.heavy.1, up_bottom),
-        D => {
-            let left_bottom = if left == D { h.light.0 } else { up_bottom };
-            let right_bottom = if right == D { h.light.0 } else { up_bottom };
-            rect(v.double.0, 0, v.light.0, left_bottom);
-            rect(v.light.1, 0, v.double.1, right_bottom);
-        }
-    }
-    match right {
-        N => {}
-        L => rect(right_left, h.light.0, width, h.light.1),
-        H => rect(right_left, h.heavy.0, width, h.heavy.1),
-        D => {
-            let top_left = if up == D { v.light.1 } else { right_left };
-            let bottom_left = if down == D { v.light.1 } else { right_left };
-            rect(top_left, h.double.0, width, h.light.0);
-            rect(bottom_left, h.light.1, width, h.double.1);
-        }
-    }
-    match down {
-        N => {}
-        L => rect(v.light.0, down_top, v.light.1, height),
-        H => rect(v.heavy.0, down_top, v.heavy.1, height),
-        D => {
-            let left_top = if left == D { h.light.1 } else { down_top };
-            let right_top = if right == D { h.light.1 } else { down_top };
-            rect(v.double.0, left_top, v.light.0, height);
-            rect(v.light.1, right_top, v.double.1, height);
-        }
-    }
-    match left {
-        N => {}
-        L => rect(0, h.light.0, left_right, h.light.1),
-        H => rect(0, h.heavy.0, left_right, h.heavy.1),
-        D => {
-            let top_right = if up == D { v.light.0 } else { left_right };
-            let bottom_right = if down == D { v.light.0 } else { left_right };
-            rect(0, h.double.0, top_right, h.light.0);
-            rect(0, h.light.1, bottom_right, h.double.1);
+    // Each arm spans `span` along its axis, between its edge and its limit,
+    // centered across it in its band. Each rail of a double arm, the one
+    // before the light band and the one after it, spans `joined` instead
+    // where the stroke crossing on its side is double too, stopping at the
+    // near edge of that stroke's light band.
+    for (style, vertical, span, joined) in [
+        (up, true, (0, up_bottom), (0, h.light.0)),
+        (right, false, (right_left, width), (v.light.1, width)),
+        (down, true, (down_top, height), (h.light.1, height)),
+        (left, false, (0, left_right), (0, v.light.0)),
+    ] {
+        // Crossings in rail order: left and right of a vertical arm, above
+        // and below a horizontal one.
+        let (band, crossings) = if vertical {
+            (v, [left, right])
+        } else {
+            (h, [up, down])
+        };
+        let mut rect = |(a0, a1): (u32, u32), (s0, s1): (u32, u32)| {
+            let [x0, y0, x1, y1] = if vertical {
+                [a0, s0, a1, s1]
+            } else {
+                [s0, a0, s1, a1]
+            };
+            canvas.box_(x0 as i32, y0 as i32, x1 as i32, y1 as i32, Shade::On);
+        };
+        match style {
+            N => {}
+            L => rect(band.light, span),
+            H => rect(band.heavy, span),
+            D => {
+                let rails = [(band.double.0, band.light.0), (band.light.1, band.double.1)];
+                for (rail, crossing) in rails.into_iter().zip(crossings) {
+                    rect(rail, if crossing == D { joined } else { span });
+                }
+            }
         }
     }
 }
@@ -377,6 +367,84 @@ mod tests {
                     let label = format!("{a:?} {b:?} straight {straight}");
                     assert_eq!(band.limits(a, b, straight), expected, "{label}");
                 }
+            }
+        }
+    }
+
+    /// The inked pixels of `styles` drawn in a `width` × `height` cell.
+    fn inked(width: u32, height: u32, thickness: u32, styles: [Style; 4]) -> Vec<(i32, i32)> {
+        let metrics = Metrics {
+            cell_width: width,
+            cell_height: height,
+            box_thickness: thickness,
+        };
+        let mut canvas = Canvas::new(width, height);
+        lines(metrics, &mut canvas, styles);
+        let Some(sprite) = canvas.finish() else {
+            return Vec::new();
+        };
+        let size = sprite.size.x as usize;
+        (sprite.alpha.iter().enumerate())
+            .filter(|(_, alpha)| **alpha > 0)
+            .map(|(i, _)| sprite.offset + IVec2::new((i % size) as i32, (i / size) as i32))
+            .map(|at| (at.x, at.y))
+            .collect()
+    }
+
+    #[test]
+    fn double_rails_join_the_double_stroke_on_their_own_side() {
+        // In a 9x17 cell, inner double rails stop at each other's near light
+        // edge, outer rails meet at their corner, and an opposite light arm
+        // crosses the double band to the cell edge.
+        let (x, y) = (Band::across(9, 1), Band::across(17, 1));
+        let (x_outer, y_outer) = (x.double.1 - 1, y.double.1 - 1);
+        let pixels = inked(9, 17, 1, [D, L, N, D]);
+        let lit = |px: u32, py: u32| pixels.contains(&(px as i32, py as i32));
+        // Inner horizontal rail stops before the light column; outer rail connects to the outer
+        // vertical rail and stops there.
+        assert!(lit(x.double.0, y.double.0));
+        assert!(!lit(x.light.0, y.double.0));
+        assert!(lit(x.light.0, y_outer));
+        assert!(lit(x_outer, y_outer));
+        assert!(!lit(x.double.1, y_outer));
+        assert!(!lit(x_outer, y.double.1));
+        // The right light arm crosses the vertical double band to the right cell edge.
+        assert!(lit(x.double.0, y.light.0));
+        assert!(lit(x.light.0, y.light.0));
+        assert!(lit(8, y.light.0));
+        // Without the right light arm, the inner vertical rail visibly stops at the light row
+        // while the outer vertical rail continues through it to meet the outer horizontal rail.
+        let corner = inked(9, 17, 1, [D, N, N, D]);
+        let lit_corner = |px: u32, py: u32| corner.contains(&(px as i32, py as i32));
+        assert!(!lit_corner(x.double.0, y.light.0));
+        assert!(lit_corner(x_outer, y.light.0));
+        assert!(lit_corner(x_outer, y_outer));
+    }
+
+    /// Swapping the axes draws the transposed strokes: up and left trade
+    /// places, as do down and right.
+    #[test]
+    fn lines_transpose_with_their_cell() {
+        let styles = [N, L, H, D];
+        for (width, height, thickness) in [(9, 17, 1), (12, 7, 2), (11, 20, 3), (4, 4, 1)] {
+            for index in 0..256 {
+                let [up, right, down, left] =
+                    [0, 2, 4, 6].map(|shift| styles[(index >> shift) & 3]);
+                let mut transposed: Vec<_> =
+                    inked(width, height, thickness, [up, right, down, left])
+                        .into_iter()
+                        .map(|(x, y)| (y, x))
+                        .collect();
+                transposed.sort_by_key(|(x, y)| (*y, *x));
+                let label = format!(
+                    "{:?} at {width}x{height}+{thickness}",
+                    [up, right, down, left]
+                );
+                assert_eq!(
+                    transposed,
+                    inked(height, width, thickness, [left, down, right, up]),
+                    "{label}"
+                );
             }
         }
     }
