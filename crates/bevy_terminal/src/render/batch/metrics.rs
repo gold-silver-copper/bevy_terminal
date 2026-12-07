@@ -388,28 +388,6 @@ pub(super) fn refine_metrics(
     raster
 }
 
-/// The inked columns of an atlas glyph (every column when the atlas has no
-/// CPU data).
-pub(super) fn inked_columns(image: &Image, rect: Rect) -> InkSpan {
-    let width = rect.size().x.max(0.0) as usize;
-    let Some(data) = image.data.as_ref() else {
-        // Unreadable pixels count as ink.
-        return InkSpan::of_columns((0..width).map(|_| true));
-    };
-    let atlas_width = image.texture_descriptor.size.width as usize;
-    let (x0, y0, y1) = (
-        rect.min.x as usize,
-        rect.min.y as usize,
-        rect.max.y as usize,
-    );
-    InkSpan::of_columns((0..width).map(|x| {
-        (y0..y1).any(|y| {
-            data.get((y * atlas_width + x0 + x) * 4 + 3)
-                .is_some_and(|alpha| *alpha > 0)
-        })
-    }))
-}
-
 /// The horizontal extent `[left, right)` of a bitmap's inked columns,
 /// relative to the bitmap; empty for a transparent bitmap.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -433,6 +411,15 @@ impl InkSpan {
             left: first as f32,
             right: last as f32 + 1.0,
         })
+    }
+
+    /// The span of a `size` bitmap whose texel at column `x`, row `y` has
+    /// the alpha `alpha(x, y)`.
+    pub(super) fn of_alpha(size: UVec2, alpha: impl Fn(usize, usize) -> Option<u8>) -> Self {
+        let (width, height) = (size.x as usize, size.y as usize);
+        Self::of_columns(
+            (0..width).map(|x| (0..height).any(|y| alpha(x, y).is_some_and(|a| a > 0))),
+        )
     }
 
     pub(super) fn is_empty(self) -> bool {

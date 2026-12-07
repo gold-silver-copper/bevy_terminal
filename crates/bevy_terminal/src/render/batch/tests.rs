@@ -25,7 +25,6 @@ fn unsuccessful_atlas_insertion_preserves_packing_state() {
         y: 0,
         width: 8,
         height: 8,
-        scaled: None,
     };
     assert!(atlas.cache(source, &images).is_none());
     assert!(
@@ -1695,7 +1694,6 @@ fn unified_atlas_copies_each_bevy_glyph_once_and_reuses_its_uv() {
         y: 1,
         width: 1,
         height: 1,
-        scaled: None,
     };
 
     let first = atlas.cache(glyph, &images).expect("glyph should fit");
