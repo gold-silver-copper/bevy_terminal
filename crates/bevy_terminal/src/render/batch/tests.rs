@@ -18,37 +18,19 @@ fn unsuccessful_atlas_insertion_preserves_packing_state() {
         ..default()
     };
     let cursor = atlas.cursor;
-    let images = Assets::<Image>::default();
-    let source = SourceGlyph {
-        texture: Handle::<Image>::default().id(),
-        x: 0,
-        y: 0,
-        width: 8,
-        height: 8,
+    // A 1×1 image holds none of the 8×8 glyph's texels.
+    let image = Image::default();
+    let source = |width, height| SourceGlyph {
+        texture: AssetId::default(),
+        rect: URect::new(0, 0, width, height),
     };
-    assert!(atlas.cache(source, &images).is_none());
-    assert!(
-        atlas
-            .cache(
-                SourceGlyph {
-                    width: u32::MAX,
-                    ..source
-                },
-                &images
-            )
-            .is_none()
-    );
-    assert!(
-        atlas
-            .cache(
-                SourceGlyph {
-                    height: u32::MAX,
-                    ..source
-                },
-                &images
-            )
-            .is_none()
-    );
+    for (width, height) in [(8, 8), (u32::MAX, 8), (8, u32::MAX)] {
+        assert!(
+            atlas
+                .cache_glyph(source(width, height), None, &image)
+                .is_none()
+        );
+    }
     assert_eq!(atlas.cursor, cursor);
     assert_eq!(atlas.row_height, 30);
     assert!(atlas.glyphs.is_empty());
@@ -2136,15 +2118,16 @@ fn unified_atlas_copies_each_bevy_glyph_once_and_reuses_its_uv() {
     let mut atlas = UnifiedGlyphAtlas::default();
     let glyph = SourceGlyph {
         texture: source.id(),
-        x: 1,
-        y: 1,
-        width: 1,
-        height: 1,
+        rect: URect::new(1, 1, 2, 2),
     };
-
-    let first = atlas.cache(glyph, &images).expect("glyph should fit");
+    let image = images.get(&source).unwrap();
+    let first = atlas
+        .cache_glyph(glyph, None, image)
+        .expect("glyph should fit");
     let cursor = atlas.cursor;
-    let second = atlas.cache(glyph, &images).expect("glyph should be cached");
+    let second = atlas
+        .cache_glyph(glyph, None, image)
+        .expect("glyph should be cached");
     assert_eq!(first, second);
     assert_eq!(atlas.cursor, cursor);
     assert_eq!(atlas.glyphs.len(), 1);

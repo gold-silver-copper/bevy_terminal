@@ -208,28 +208,22 @@ const SYMBOL_RESCALES: usize = 2;
 fn run_ink(run: &ShapedRun, images: &Assets<Image>) -> Option<Rect> {
     let mut bounds: Option<Rect> = None;
     for glyph in &run.glyphs {
-        let image = images.get(glyph.atlas_info.texture);
-        let Some((image, data)) = image
-            .filter(|image| image.texture_descriptor.format == GLYPH_FORMAT)
-            .and_then(|image| image.data.as_ref().map(|data| (image, data)))
-        else {
+        let texels = images.get(glyph.atlas_info.texture).and_then(|image| {
+            let rect = texel_rect(glyph.atlas_info.rect, image.size())?;
+            Some((rect.width() as usize, texels(image, rect)?))
+        });
+        let Some((width, pixels)) = texels else {
             debug!("bevy_terminal: glyph atlas unreadable; symbol drawn unconstrained");
             return None;
         };
-        let rect = glyph.atlas_info.rect;
-        let size = rect.size().as_uvec2();
         let origin = glyph_rect(glyph).min;
-        for y in 0..size.y {
-            for x in 0..size.x {
-                let offset =
-                    ((rect.min.y as u32 + y) * image.width() + rect.min.x as u32 + x) as usize * 4;
-                if data.get(offset + 3).is_none_or(|alpha| *alpha == 0) {
-                    continue;
-                }
-                let pixel = origin + Vec2::new(x as f32, y as f32);
-                let pixel = Rect::from_corners(pixel, pixel + Vec2::ONE);
-                bounds = Some(bounds.map_or(pixel, |bounds| bounds.union(pixel)));
+        for (index, pixel) in pixels.as_chunks::<4>().0.iter().enumerate() {
+            if pixel[3] == 0 {
+                continue;
             }
+            let pixel = origin + Vec2::new((index % width) as f32, (index / width) as f32);
+            let pixel = Rect::from_corners(pixel, pixel + Vec2::ONE);
+            bounds = Some(bounds.map_or(pixel, |bounds| bounds.union(pixel)));
         }
     }
     bounds
@@ -246,57 +240,63 @@ pub(super) struct CachedGlyph {
     pub(super) ink: InkSpan,
 }
 
-/// A glyph's rectangle in one of Bevy's font atlases.
+/// A glyph's texels in one of Bevy's font atlases.
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub(super) struct SourceGlyph {
     pub(super) texture: AssetId<Image>,
-    pub(super) x: u32,
-    pub(super) y: u32,
-    pub(super) width: u32,
-    pub(super) height: u32,
+    pub(super) rect: URect,
+}
+
+/// The texels `rect` samples in a `size` texture: `None` unless its edges
+/// are whole texels, in order, inside the texture.
+pub(super) fn texel_rect(rect: Rect, size: UVec2) -> Option<URect> {
+    let whole = |edge: Vec2| edge == edge.round();
+    let inside = Vec2::ZERO.cmple(rect.min).all()
+        && rect.min.cmple(rect.max).all()
+        && rect.max.cmple(size.as_vec2()).all();
+    (inside && whole(rect.min) && whole(rect.max))
+        .then(|| URect::from_corners(rect.min.as_uvec2(), rect.max.as_uvec2()))
+}
+
+/// The RGBA8 pixels of `rect` in `image`: `None` unless the CPU holds them,
+/// in the glyph format and with every row of `rect` whole.
+pub(super) fn texels(image: &Image, rect: URect) -> Option<Vec<u8>> {
+    let data = image
+        .data
+        .as_ref()
+        .filter(|_| image.texture_descriptor.format == GLYPH_FORMAT)?;
+    if !(rect.min.cmple(rect.max).all() && rect.max.cmple(image.size()).all()) {
+        return None;
+    }
+    // Each row stays inside its own image row.
+    let stride = image.width() as usize * 4;
+    let (left, right) = (rect.min.x as usize * 4, rect.max.x as usize * 4);
+    let mut pixels = Vec::with_capacity((right - left) * rect.height() as usize);
+    for y in rect.min.y as usize..rect.max.y as usize {
+        let row = y.checked_mul(stride)?;
+        pixels.extend_from_slice(data.get(row + left..row + right)?);
+    }
+    Some(pixels)
+}
+
+/// The inked columns of `size` RGBA8 `pixels`.
+fn alpha_ink(pixels: &[u8], size: UVec2) -> InkSpan {
+    InkSpan::of_alpha(size, |x, y| {
+        pixels.get((y * size.x as usize + x) * 4 + 3).copied()
+    })
 }
 
 /// The UV rectangle and inked columns of a glyph drawn straight from Bevy's
-/// atlas `image`, for when the terminal's atlas cannot hold it. Without CPU
-/// pixels every column counts as ink.
-fn unatlased(image: &Image, rect: Rect) -> (Vec4, InkSpan) {
-    let atlas = image.texture_descriptor.size;
-    let uv = Vec4::new(
-        rect.min.x / atlas.width as f32,
-        rect.min.y / atlas.height as f32,
-        rect.max.x / atlas.width as f32,
-        rect.max.y / atlas.height as f32,
+/// atlas `image`, for when the terminal's atlas cannot hold it. Without
+/// readable CPU pixels every column counts as ink.
+fn unatlased(image: &Image, rect: URect) -> (Vec4, InkSpan) {
+    let atlas = image.size().as_vec2();
+    let (min, max) = (rect.min.as_vec2() / atlas, rect.max.as_vec2() / atlas);
+    let ink = texels(image, rect).map_or_else(
+        || InkSpan::of_columns((0..rect.width()).map(|_| true)),
+        |pixels| alpha_ink(&pixels, rect.size()),
     );
-    let size = rect.size().max(Vec2::ZERO).as_uvec2();
-    let Some(data) = image.data.as_ref() else {
-        return (uv, InkSpan::of_columns((0..size.x).map(|_| true)));
-    };
-    let (x0, y0) = (rect.min.x as usize, rect.min.y as usize);
-    let stride = atlas.width as usize;
-    let ink = InkSpan::of_alpha(size, |x, y| {
-        data.get(((y0 + y) * stride + x0 + x) * 4 + 3).copied()
-    });
-    (uv, ink)
-}
-
-/// The RGBA8 pixels of a Bevy atlas glyph.
-fn source_pixels(source: SourceGlyph, images: &Assets<Image>) -> Option<Vec<u8>> {
-    let image = images.get(source.texture)?;
-    if image.texture_descriptor.format != GLYPH_FORMAT
-        || source.x.checked_add(source.width)? > image.width()
-        || source.y.checked_add(source.height)? > image.height()
-    {
-        return None;
-    }
-    let data = image.data.as_ref()?;
-    let stride = image.width() as usize * 4;
-    let row_bytes = source.width as usize * 4;
-    let mut pixels = Vec::with_capacity(row_bytes * source.height as usize);
-    for row in 0..source.height {
-        let start = (source.y + row) as usize * stride + source.x as usize * 4;
-        pixels.extend_from_slice(data.get(start..start + row_bytes)?);
-    }
-    Some(pixels)
+    (Vec4::new(min.x, min.y, max.x, max.y), ink)
 }
 
 /// Resamples straight-alpha RGBA8 pixels from `from` to `to` with a box
@@ -374,12 +374,12 @@ pub(super) fn resample(pixels: &[u8], from: UVec2, to: UVec2) -> Vec<u8> {
     result
 }
 
-/// What a unified atlas entry holds: a copy of a Bevy atlas glyph, one
-/// resampled to a size, or a procedurally drawn sprite for a cell size.
+/// What a unified atlas entry holds: a copy of a Bevy atlas glyph,
+/// resampled to a size if one is given (even its own), or a procedurally
+/// drawn sprite for a cell size.
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub(super) enum AtlasKey {
-    Source(SourceGlyph),
-    Scaled(SourceGlyph, UVec2),
+    Glyph(SourceGlyph, Option<UVec2>),
     Sprite { codepoint: u32, size: UVec2 },
 }
 
@@ -445,29 +445,27 @@ impl Default for UnifiedGlyphAtlas {
 }
 
 impl UnifiedGlyphAtlas {
-    /// Copies a Bevy atlas glyph into the atlas, returning its UV rectangle
-    /// and inked columns.
-    pub(super) fn cache(
+    /// Copies a Bevy atlas glyph from its `image` into the atlas, resampled
+    /// to `scaled` pixels if given, returning its UV rectangle and inked
+    /// columns.
+    pub(super) fn cache_glyph(
         &mut self,
         source: SourceGlyph,
-        images: &Assets<Image>,
+        scaled: Option<UVec2>,
+        image: &Image,
     ) -> Option<(Vec4, InkSpan)> {
-        let size = UVec2::new(source.width, source.height);
-        self.entry(AtlasKey::Source(source), size, || {
-            source_pixels(source, images)
-        })
-    }
-
-    /// Resamples a Bevy atlas glyph to `scaled` pixels into the atlas.
-    pub(super) fn cache_scaled(
-        &mut self,
-        source: SourceGlyph,
-        scaled: UVec2,
-        images: &Assets<Image>,
-    ) -> Option<(Vec4, InkSpan)> {
-        let size = UVec2::new(source.width, source.height);
-        let pixels = || Some(resample(&source_pixels(source, images)?, size, scaled));
-        self.entry(AtlasKey::Scaled(source, scaled), scaled, pixels)
+        let size = source.rect.size();
+        self.entry(
+            AtlasKey::Glyph(source, scaled),
+            scaled.unwrap_or(size),
+            || {
+                let pixels = texels(image, source.rect)?;
+                Some(match scaled {
+                    Some(scaled) => resample(&pixels, size, scaled),
+                    None => pixels,
+                })
+            },
+        )
     }
 
     /// Adds a sprite drawn for a `cell` to the atlas.
@@ -514,9 +512,7 @@ impl UnifiedGlyphAtlas {
             self.overflowed = true;
             return None;
         }
-        let ink = InkSpan::of_alpha(size, |x, y| {
-            pixels.get((y * size.x as usize + x) * 4 + 3).copied()
-        });
+        let ink = alpha_ink(&pixels, size);
         #[cfg(test)]
         {
             let stride = self.size as usize * 4;
@@ -1000,13 +996,6 @@ pub(super) fn cached_shape<'s>(
     };
     let mut cached = Vec::with_capacity(shaped.glyphs.len());
     for glyph in shaped.glyphs {
-        let Some(image) = cx.images.get(glyph.atlas_info.texture) else {
-            cx.failure
-                .get_or_insert_with(|| ShapingFailure::AtlasUnavailable {
-                    fonts: Box::new(config.font.clone()),
-                });
-            return Cow::Borrowed(&[]);
-        };
         let bitmap = glyph_rect(&glyph);
         let atlas_rect = glyph.atlas_info.rect;
         // The part of Bevy's atlas drawn, the box it is drawn in, and how
@@ -1033,25 +1022,29 @@ pub(super) fn cached_shape<'s>(
                 )
             }
         };
-        let source = SourceGlyph {
-            texture: glyph.atlas_info.texture,
-            x: rect.min.x as u32,
-            y: rect.min.y as u32,
-            width: rect.width() as u32,
-            height: rect.height() as u32,
+        // A missing atlas, or texels outside it, cannot be drawn.
+        let texture = glyph.atlas_info.texture;
+        let found = cx
+            .images
+            .get(texture)
+            .and_then(|image| Some((image, texel_rect(rect, image.size())?)));
+        let Some((image, rect)) = found else {
+            cx.failure
+                .get_or_insert_with(|| ShapingFailure::AtlasUnavailable {
+                    fonts: Box::new(config.font.clone()),
+                });
+            return Cow::Borrowed(&[]);
         };
-        let entry = match stretch {
-            None => glyph_atlas.cache(source, cx.images),
-            Some(_) => glyph_atlas.cache_scaled(source, size.as_uvec2(), cx.images),
-        };
-        // Without room in the atlas it is drawn from Bevy's, in the same box,
-        // until the atlas starts afresh.
-        let (texture, (uv, ink)) = match entry {
+        let source = SourceGlyph { texture, rect };
+        let scaled = stretch.map(|_| size.as_uvec2());
+        // Without room in the atlas, or CPU pixels to copy, it is drawn from
+        // Bevy's, in the same box, until the atlas starts afresh.
+        let (texture, (uv, ink)) = match glyph_atlas.cache_glyph(source, scaled, image) {
             Some(entry) => (glyph_atlas.id, entry),
             None => {
                 let (uv, ink) = unatlased(image, rect);
                 let (left, right) = (ink.left * widen, ink.right * widen);
-                (source.texture, (uv, InkSpan { left, right }))
+                (texture, (uv, InkSpan { left, right }))
             }
         };
         cached.push(CachedGlyph {
@@ -1070,7 +1063,7 @@ pub(super) fn cached_shape<'s>(
 mod tests {
     use super::*;
     use bevy::asset::RenderAssetUsages;
-    use bevy::render::render_resource::{Extent3d, TextureDimension};
+    use bevy::render::render_resource::{Extent3d, TextureDimension, TextureFormat};
     use std::cell::Cell;
 
     thread_local! {
@@ -1156,36 +1149,137 @@ mod tests {
         assert!(atlas.glyphs.is_empty() && atlas.uploads.is_empty());
     }
 
-    #[test]
-    fn unreadable_source_glyphs_count_every_column_as_ink() {
+    /// A `width`×`height` glyph-format image of white texels with these alphas.
+    fn alpha_image(width: u32, height: u32, alphas: &[u8]) -> Image {
         let size = Extent3d {
-            width: 8,
-            height: 4,
+            width,
+            height,
             depth_or_array_layers: 1,
         };
-        let rect = Rect::new(2.0, 1.0, 5.0, 3.0);
-        let unreadable = Image::new_uninit(
+        let usage = RenderAssetUsages::MAIN_WORLD;
+        Image::new(
             size,
             TextureDimension::D2,
+            white(alphas),
             GLYPH_FORMAT,
-            RenderAssetUsages::RENDER_WORLD,
+            usage,
+        )
+    }
+
+    #[test]
+    fn atlas_rectangles_are_validated_before_any_texel_is_read() {
+        let size = UVec2::splat(2);
+        let rect = |x0, y0, x1, y1| Rect {
+            min: Vec2::new(x0, y0),
+            max: Vec2::new(x1, y1),
+        };
+        // Whole texels inside, up to the exclusive right and bottom edges.
+        let corner = Some(URect::new(1, 1, 2, 2));
+        assert_eq!(texel_rect(rect(1.0, 1.0, 2.0, 2.0), size), corner);
+        let empty = Some(URect::new(2, 0, 2, 2));
+        assert_eq!(texel_rect(rect(2.0, 0.0, 2.0, 2.0), size), empty);
+        for invalid in [
+            // Past the right edge, where (2, 0) would alias (0, 1).
+            rect(2.0, 0.0, 3.0, 1.0),
+            rect(0.0, 1.0, 1.0, 3.0),
+            rect(-1.0, 0.0, 1.0, 1.0),
+            rect(1.0, 1.0, 0.0, 2.0),
+            rect(0.5, 0.0, 1.0, 1.0),
+            rect(0.0, 0.0, 1.5, 1.0),
+            rect(f32::NAN, 0.0, 1.0, 1.0),
+            rect(0.0, 0.0, f32::INFINITY, 1.0),
+            rect(f32::NEG_INFINITY, 0.0, 1.0, 1.0),
+        ] {
+            assert_eq!(texel_rect(invalid, size), None, "{invalid:?}");
+        }
+        // Only (0, 1) is inked; no read past the first row's end reaches it.
+        let image = alpha_image(2, 2, &[0, 0, 255, 0]);
+        assert_eq!(texels(&image, URect::new(2, 0, 3, 1)), None);
+        assert_eq!(texels(&image, URect::new(0, 1, 1, 2)), Some(white(&[255])));
+        assert_eq!(texels(&image, URect::new(1, 1, 2, 2)), Some(white(&[0])));
+        assert_eq!(texels(&image, URect::new(2, 0, 2, 2)), Some(Vec::new()));
+        let inverted = URect {
+            min: UVec2::ONE,
+            max: UVec2::ZERO,
+        };
+        assert_eq!(texels(&image, inverted), None);
+    }
+
+    #[test]
+    fn unreadable_source_glyphs_count_every_column_as_ink() {
+        let rect = URect::new(2, 1, 5, 3);
+        let full_width = |image: &Image| {
+            let (uv, ink) = unatlased(image, rect);
+            assert_eq!(uv, Vec4::new(0.25, 0.25, 0.625, 0.75));
+            assert_eq!((ink.left, ink.right), (0.0, 3.0));
+        };
+        // Absent pixels, another format, and a truncated last row.
+        let mut absent = alpha_image(8, 4, &[0; 32]);
+        absent.data = None;
+        full_width(&absent);
+        let other_format = Image::new(
+            Extent3d {
+                width: 8,
+                height: 4,
+                depth_or_array_layers: 1,
+            },
+            TextureDimension::D2,
+            vec![255; 32],
+            TextureFormat::R8Unorm,
+            RenderAssetUsages::MAIN_WORLD,
         );
-        let (uv, ink) = unatlased(&unreadable, rect);
-        assert_eq!(uv, Vec4::new(0.25, 0.25, 0.625, 0.75));
-        assert_eq!((ink.left, ink.right), (0.0, 3.0));
-        // Readable pixels are scanned inside the rectangle only.
+        full_width(&other_format);
+        let mut truncated = alpha_image(8, 4, &[255; 32]);
+        truncated.data.as_mut().unwrap().truncate(2 * 8 * 4 + 4 * 4);
+        full_width(&truncated);
+        assert_eq!(texels(&truncated, rect), None);
+        assert!(texels(&truncated, URect::new(2, 1, 5, 2)).is_some());
+        // Readable pixels are scanned inside the rectangle only; transparent
+        // ones are no ink at all.
         let mut alphas = [0; 32];
         alphas[2 * 8 + 3] = 1;
         alphas[8 + 7] = 1;
-        let readable = Image::new(
-            size,
-            TextureDimension::D2,
-            white(&alphas),
-            GLYPH_FORMAT,
-            RenderAssetUsages::MAIN_WORLD,
-        );
-        let (_, ink) = unatlased(&readable, rect);
+        let (_, ink) = unatlased(&alpha_image(8, 4, &alphas), rect);
         assert_eq!((ink.left, ink.right), (1.0, 2.0));
+        let (_, ink) = unatlased(&alpha_image(8, 4, &[0; 32]), rect);
+        assert!(ink.is_empty());
+    }
+
+    #[test]
+    fn bevy_glyphs_are_keyed_by_resampling_and_hits_read_no_pixels() {
+        let mut image = alpha_image(2, 1, &[255, 0]);
+        let readable = image.data.clone();
+        // A transparent texel's colour, which resampling drops.
+        if let Some(data) = &mut image.data {
+            data[4..7].fill(9);
+        }
+        let source = SourceGlyph {
+            texture: AssetId::default(),
+            rect: URect::new(0, 0, 2, 1),
+        };
+        let own_size = Some(UVec2::new(2, 1));
+        let mut atlas = UnifiedGlyphAtlas::default();
+        let native = atlas.cache_glyph(source, None, &image).unwrap();
+        let resampled = atlas.cache_glyph(source, own_size, &image).unwrap();
+        assert_ne!(
+            native.0, resampled.0,
+            "an equal-size resample is its own entry"
+        );
+        let uploaded: Vec<_> = atlas.uploads.iter().map(|u| &u.pixels[4..]).collect();
+        assert_eq!(uploaded, [[9, 9, 9, 0], [0, 0, 0, 0]]);
+        // Hits copy nothing, even from a source no longer readable.
+        image.data = None;
+        assert_eq!(atlas.cache_glyph(source, None, &image), Some(native));
+        assert_eq!(atlas.cache_glyph(source, own_size, &image), Some(resampled));
+        assert_eq!(atlas.uploads.len(), 2);
+        // Without room, an unreadable miss leaves the atlas as it is; a
+        // readable one marks it full.
+        atlas.cursor = UVec2::splat(atlas.size - 1);
+        assert_eq!(atlas.cache_glyph(source, Some(UVec2::ONE), &image), None);
+        assert!(!atlas.overflowed);
+        image.data = readable;
+        assert_eq!(atlas.cache_glyph(source, Some(UVec2::ONE), &image), None);
+        assert!(atlas.overflowed);
     }
 
     #[test]
