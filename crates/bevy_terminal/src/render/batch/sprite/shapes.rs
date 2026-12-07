@@ -75,14 +75,14 @@ fn quadrants(codepoint: u32) -> u32 {
 /// The single opaque rectangle `[x0, y0, x1, y1]` (cell pixels) of a block
 /// element drawn as one: eighths, halves, the full block and single
 /// quadrants. `None` for every other codepoint, including combined
-/// quadrants, whose rectangles overlap at odd sizes.
+/// quadrants, whose rectangles overlap at odd sizes. A recognized block may
+/// have an empty rectangle when its fraction rounds to zero.
 pub(crate) fn solid_block(codepoint: u32, metrics: Metrics) -> Option<[i32; 4]> {
     let eighth = |n: u32| f64::from(n) / 8.0;
     let rect = |alignment, width, height| block_rect(metrics, alignment, width, height);
     Some(match codepoint {
         0x2580 => rect(UPPER, 1.0, 0.5),
-        0x2581..=0x2587 => rect(LOWER, 1.0, eighth(codepoint - 0x2580)),
-        0x2588 => [0, 0, metrics.cell_width as i32, metrics.cell_height as i32],
+        0x2581..=0x2588 => rect(LOWER, 1.0, eighth(codepoint - 0x2580)),
         0x2589..=0x258f => rect(LEFT, eighth(0x2590 - codepoint), 1.0),
         0x2590 => rect(RIGHT, 0.5, 1.0),
         0x2594 => rect(UPPER, 1.0, eighth(1)),

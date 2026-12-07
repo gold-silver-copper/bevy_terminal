@@ -14,7 +14,7 @@ fn metrics(cell_width: u32, cell_height: u32, box_thickness: u32) -> Metrics {
 }
 
 fn sprites() -> impl Iterator<Item = u32> {
-    (0x2500..=0x1ceaf).filter(|codepoint| is_sprite(*codepoint))
+    (0x2500..=0x1fbef).filter(|codepoint| is_sprite(*codepoint))
 }
 
 /// The coverage of `codepoint` inside the cell, row by row; ink drawn
@@ -815,6 +815,151 @@ fn braille_dots_form_a_bounded_grid_in_unicode_order() {
                     .all(),
                 "dot exceeds cell at {m:?}"
             );
+        }
+    }
+}
+
+#[test]
+fn legacy_circles_use_their_own_centers_and_fill_styles() {
+    let m = metrics(18, 25, 2);
+    let (w, h) = m.size();
+    let point = DVec2::new;
+    let sides = [
+        point(w / 2.0, 0.0),
+        point(w, h / 2.0),
+        point(w / 2.0, h),
+        point(0.0, h / 2.0),
+    ];
+    let corners = [point(w, 0.0), point(0.0, h), point(w, h), point(0.0, 0.0)];
+    let check = |codepoint, centers: &[DVec2], stroke| {
+        let mut expected = Canvas::new(m.cell_width, m.cell_height);
+        expected.clip_to_cell();
+        for &center in centers {
+            expected.circle(center, w.min(h) / 2.0, stroke);
+        }
+        assert!(
+            draw(codepoint, m) == expected.finish(),
+            "U+{codepoint:X} at {m:?}"
+        );
+    };
+    let outline = Some(f64::from(m.box_thickness));
+    for (i, center) in sides.into_iter().enumerate() {
+        check(0x1fbe0 + i as u32, &[center], outline);
+        check(0x1fbe8 + i as u32, &[center], None);
+    }
+    for (i, center) in corners.into_iter().enumerate() {
+        check(0x1fbec + i as u32, &[center], None);
+    }
+    check(0x1ce00, &[sides[3], sides[1]], outline);
+    check(0x1ce01, &[sides[0], sides[2]], outline);
+}
+
+#[test]
+fn legacy_blocks_and_box_corner_bars_align_to_their_edges() {
+    let (w, h, t) = (18, 25, 2);
+    let m = metrics(w, h, t);
+    let test = |codepoint, inside: &dyn Fn(u32, u32) -> bool| {
+        for (index, alpha) in cell_alpha(codepoint, m).into_iter().enumerate() {
+            let (x, y) = (index as u32 % w, index as u32 / w);
+            assert_eq!(alpha != 0, inside(x, y), "U+{codepoint:X} at ({x}, {y})");
+        }
+    };
+    // Blocks round their size first, then align the rectangle.
+    let (bw, bh) = (w / 2, h.div_ceil(2));
+    for (i, (left, top)) in [
+        ((w - bw) / 2, 0),
+        ((w - bw) / 2, h - bh),
+        (0, (h - bh) / 2),
+        (w - bw, (h - bh) / 2),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        test(0x1fbe4 + i as u32, &|x, y| {
+            (left..left + bw).contains(&x) && (top..top + bh).contains(&y)
+        });
+    }
+    let mid = (h - t) / 2;
+    test(0x1cc1b, &|x, y| {
+        (mid..mid + t).contains(&y) || (x >= w - t && y < h / 2)
+    });
+    test(0x1cc1c, &|x, y| {
+        (mid..mid + t).contains(&y) || (x >= w - t && y >= h / 2)
+    });
+    test(0x1cc1d, &|x, y| y < t || (x < t && y < h / 2));
+    test(0x1cc1e, &|x, y| y >= h - t || (x < t && y >= h / 2));
+}
+
+#[test]
+fn separated_grid_preserves_row_order_and_shares_outer_gaps() {
+    for rows in [2_i32, 3] {
+        let base = if rows == 2 { 0x1cc20 } else { 0x1ce50 };
+        for w in [1_i32, 9, 28] {
+            for h in 1_i32..=26 {
+                let m = metrics(w as u32, h as u32, 1);
+                let gap = (w / 12).max(1);
+                let rects: Vec<_> =
+                    legacy::separated_grid(base + (1 << (2 * rows)) - 1, m).collect();
+                let usable = h - 2 * gap * rows - if rows == 2 { h % 2 } else { 2 * (h % 3 / 2) };
+                let outer_height = (f64::from(usable) / f64::from(rows)).floor() as i32;
+                for (bit, &[x0, y0, x1, y1]) in rects.iter().enumerate() {
+                    let codepoint = base + (1 << bit);
+                    assert_eq!(
+                        legacy::separated_grid(codepoint, m).collect::<Vec<_>>(),
+                        vec![[x0, y0, x1, y1]]
+                    );
+                    if bit % 2 == 0 {
+                        assert_eq!(x0, gap);
+                    } else {
+                        assert_eq!(x1, w - gap);
+                    }
+                    let row = bit as i32 / 2;
+                    if row == 0 {
+                        assert_eq!(y0, gap);
+                    }
+                    if row == rows - 1 {
+                        assert_eq!(y1, h - gap);
+                    }
+                    assert_eq!(
+                        y1 - y0,
+                        if rows == 3 && row == 1 {
+                            usable - 2 * outer_height
+                        } else {
+                            outer_height
+                        },
+                        "row {row}, {m:?}"
+                    );
+                    let sprite = draw(codepoint, m);
+                    if x1 <= x0 || y1 <= y0 {
+                        assert!(sprite.is_none(), "reversed bounds must not draw");
+                    } else {
+                        let sprite = sprite.unwrap();
+                        assert_eq!(sprite.offset, IVec2::new(x0, y0));
+                        assert_eq!(sprite.size, UVec2::new((x1 - x0) as u32, (y1 - y0) as u32));
+                    }
+                }
+                assert_eq!(rects.len(), 2 * rows as usize);
+            }
+        }
+    }
+}
+
+#[test]
+fn diagonal_hatching_repeats_at_both_cell_edges() {
+    for m in [metrics(22, 44, 2), metrics(9, 13, 2), metrics(1, 5, 3)] {
+        let (w, h) = m.size();
+        for rising in [false, true] {
+            let lines: Vec<_> = legacy::hatch_lines(m, rising).collect();
+            let count = (lines.len() - 1) / 2;
+            let period = lines[1].0.x - lines[0].0.x;
+            let equal = |a: f64, b: f64| (a - b).abs() <= 1e-10;
+            assert!(equal(period * count as f64, w), "{m:?}, rising={rising}");
+            for ((top, bottom), (next_top, next_bottom)) in lines.iter().zip(lines.iter().skip(1)) {
+                assert!(equal(next_top.x - top.x, period));
+                assert!(equal(next_bottom.x - bottom.x, period));
+                assert!(equal(bottom.x - top.x, if rising { -w } else { w }));
+                assert_eq!((top.y, bottom.y), (0.0, h));
+            }
         }
     }
 }
