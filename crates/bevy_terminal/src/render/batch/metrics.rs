@@ -340,11 +340,7 @@ pub(super) fn refine_metrics(
             f64::from(raster.cell_size.y - face_top - face_height),
             f64::from(cap_height),
         );
-        raster.face_dx = if advance < raster.cell_size.x {
-            ((raster.cell_size.x - advance) / 2.0).round()
-        } else {
-            0.0
-        };
+        raster.face_dx = ((raster.cell_size.x - advance).max(0.0) / 2.0).round();
     }
     debug!(
         "bevy_terminal: cell {}x{}px font {:.2}px text box {:?} offset {} box thickness {}",

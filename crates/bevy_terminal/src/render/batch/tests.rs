@@ -310,6 +310,44 @@ fn refined_metrics_take_the_baseline_of_the_final_cell_height() {
     );
 }
 
+/// Text sits centered in an explicit cell wider than its advance, by whole
+/// pixels with a half pixel rounding right, and is never moved left in a
+/// cell that is not wider.
+#[test]
+fn explicit_cells_center_text_by_whole_pixels() {
+    use bevy::ecs::system::SystemState;
+    let mut app = text_app();
+    let regular = app
+        .world_mut()
+        .resource_mut::<Assets<Font>>()
+        .add(Font::from_bytes(
+            include_bytes!("../../../assets/fonts/jetbrains-mono/JetBrainsMono-Regular.ttf")
+                .to_vec(),
+        ));
+    for _ in 0..3 {
+        app.update();
+    }
+    let mut resources = SystemState::<TextResources>::new(app.world_mut());
+    let mut text = resources.get_mut(app.world_mut()).unwrap();
+    // JetBrains Mono advances 0.6 em: 12 px at 20 px.
+    for (width, face_dx) in [(10.0, 0.0), (12.0, 0.0), (15.0, 2.0), (20.0, 4.0)] {
+        let config = TerminalRenderConfig {
+            font: super::super::FontFaces::regular(regular.clone()),
+            sizing: TerminalSizing::Fixed {
+                cell_size: Vec2::new(width, 30.0),
+                font_size: 20.0,
+            },
+            ..default()
+        };
+        let (requested, line_height) = initial(&config, 38.4);
+        let mut cx = text.context();
+        let raster = refine_metrics(&config, line_height, requested, &mut cx);
+        assert!(cx.failure.is_none());
+        assert_eq!(raster.face.face_width, 12.0, "the advance");
+        assert_eq!(raster.face_dx, face_dx, "a {width} px cell");
+    }
+}
+
 #[test]
 fn stretched_runs_keep_their_box_when_drawn_from_bevys_atlas() {
     use bevy::ecs::system::SystemState;
