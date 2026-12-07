@@ -336,8 +336,6 @@ enum Face {
 }
 
 impl Face {
-    const ALL: [Self; 4] = [Self::Regular, Self::Bold, Self::Italic, Self::BoldItalic];
-
     fn of(flags: StyleFlags) -> Self {
         match (
             flags.contains(StyleFlags::BOLD),

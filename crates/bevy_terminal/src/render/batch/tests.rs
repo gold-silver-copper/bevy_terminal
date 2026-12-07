@@ -239,6 +239,78 @@ fn failed_measurement_and_shapes_retry_after_font_registration() {
 }
 
 #[test]
+fn refined_metrics_take_the_baseline_of_the_final_cell_height() {
+    use bevy::ecs::system::SystemState;
+    let mut app = text_app();
+    let missing = app.world().resource::<Assets<Font>>().reserve_handle();
+    let mut fonts = app.world_mut().resource_mut::<Assets<Font>>();
+    let regular = fonts.add(Font::from_bytes(
+        include_bytes!("../../../assets/fonts/jetbrains-mono/JetBrainsMono-Regular.ttf").to_vec(),
+    ));
+    let bold = fonts.add(Font::from_bytes(
+        include_bytes!("../../../assets/fonts/jetbrains-mono/JetBrainsMono-Bold.ttf").to_vec(),
+    ));
+    for _ in 0..3 {
+        app.update();
+    }
+    let faces = |regular: Handle<Font>| super::super::FontFaces {
+        bold: Some(bold.clone().into()),
+        ..super::super::FontFaces::regular(regular)
+    };
+    let fixed = |font_size| TerminalSizing::Fixed {
+        cell_size: Vec2::new(12.0, 24.0),
+        font_size,
+    };
+    let mut resources = SystemState::<TextResources>::new(app.world_mut());
+    let mut text = resources.get_mut(app.world_mut()).unwrap();
+    // A fixed cell keeps its height; a font-driven one grows from one pixel.
+    let font_driven = TerminalSizing::FromFont {
+        font_size: 20.0,
+        line_height: 1.0,
+    };
+    for (sizing, grows) in [(fixed(20.0), false), (font_driven, true)] {
+        let config = TerminalRenderConfig {
+            font: faces(regular.clone()),
+            sizing,
+            ..default()
+        };
+        let requested = physical_config(resolve_metrics(&config, Some(38.4)), 1.0);
+        let mut cx = text.context();
+        let raster = refine_metrics(&config, Some(38.4), requested, &mut cx);
+        assert!(cx.failure.is_none());
+        assert_eq!(raster.cell_size.y > requested.cell_size.y, grows);
+        let layout = RunLayout {
+            config: &config,
+            raster,
+            viewport: Vec2::splat(4096.0),
+        };
+        let probe = shape_run("0", Face::Regular, layout, &mut cx).unwrap();
+        assert_eq!(raster.baseline, probe.baseline, "{sizing:?}");
+        assert!(raster.face.face_width > 0.0);
+        let again = refine_metrics(&config, Some(38.4), requested, &mut cx);
+        assert_eq!(again, raster, "refinement is deterministic");
+    }
+    // Styled faces are not measured against a regular face that failed, and
+    // nothing more is shaped once it has.
+    let config = TerminalRenderConfig {
+        font: faces(missing),
+        sizing: fixed(17.0),
+        ..default()
+    };
+    let atlases = text.font_atlas_set.len();
+    let mut cx = text.context();
+    let requested = physical_config(resolve_metrics(&config, None), 1.0);
+    let raster = refine_metrics(&config, None, requested, &mut cx);
+    assert!(cx.failure.is_some());
+    assert_eq!((raster.baseline, raster.glyph_offset), (0.0, 0.0));
+    assert_eq!(
+        text.font_atlas_set.len(),
+        atlases,
+        "the bold face was shaped"
+    );
+}
+
+#[test]
 fn failed_advance_discards_previous_measurement_and_pending_content() {
     use bevy::ecs::system::SystemState;
     let mut app = text_app();

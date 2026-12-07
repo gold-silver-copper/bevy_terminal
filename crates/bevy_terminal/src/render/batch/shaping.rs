@@ -64,14 +64,29 @@ pub(super) struct ShapeContext<'a, 'w> {
     pub(super) stats: &'a mut TerminalStats,
 }
 
+/// Bevy's text element for a run of `text` in `font` on a `height` line.
+pub(super) fn text_element<'a>(text: &'a str, font: &'a TextFont, height: f32) -> TextElement<'a> {
+    TextElement::Text {
+        text,
+        font,
+        color: Color::WHITE,
+        line_height: LineHeight::Px(height),
+        letter_spacing: LetterSpacing::default(),
+    }
+}
+
 /// Shapes and rasterizes `text` in `face` at the physical metrics; the
 /// layout's glyphs are positioned inside a line box `raster.cell_size.y` tall.
+/// Once this update has failed nothing more is shaped.
 pub(super) fn shape_run(
     text: &str,
     face: Face,
     layout: RunLayout<'_>,
     cx: &mut TextContext<'_>,
 ) -> Option<ShapedRun> {
+    if cx.failure.is_some() {
+        return None;
+    }
     let RunLayout {
         config,
         raster,
@@ -80,19 +95,10 @@ pub(super) fn shape_run(
     let font = text_font(&config.font, raster.font_size, face);
     let mut computed = ComputedTextBlock::default();
     let mut layout = TextLayoutInfo::default();
+    let element = text_element(text, &font, raster.cell_size.y);
     let shape_result = cx.text_pipeline.update_buffer(
         cx.fonts,
-        std::iter::once((
-            Entity::PLACEHOLDER,
-            0,
-            TextElement::Text {
-                text,
-                font: &font,
-                color: Color::WHITE,
-                line_height: LineHeight::Px(raster.cell_size.y),
-                letter_spacing: LetterSpacing::default(),
-            },
-        )),
+        std::iter::once((Entity::PLACEHOLDER, 0, element)),
         LineBreak::NoWrap,
         Justify::Left,
         TextBounds::UNBOUNDED,
@@ -778,6 +784,9 @@ struct Stretch {
 /// target box by the constraint's alignment and snapped to whole pixels.
 /// Stretched glyphs are rasterized at the larger of their two scales and
 /// resampled to the target box when copied to the atlas.
+///
+/// A run that cannot be measured is returned to be drawn unconstrained;
+/// `Err(None)` means shaping it again failed.
 fn fit_run(
     target_run: Run<'_>,
     layout: RunLayout<'_>,
@@ -785,7 +794,7 @@ fn fit_run(
     run: ShapedRun,
     translate: Vec2,
     constraint: Constraint,
-) -> Result<Fitted, ShapedRun> {
+) -> Result<Fitted, Option<ShapedRun>> {
     let Run {
         text,
         face,
@@ -801,7 +810,7 @@ fn fit_run(
         }
     };
     let Some(measured) = measure(&run, cx.images) else {
-        return Err(run);
+        return Err(Some(run));
     };
     // Cell pixels (y down) of the scene, which adds the uniform text offset.
     let offset = Vec2::new(0.0, raster.glyph_offset);
@@ -844,7 +853,9 @@ fn fit_run(
                 ..layout
             };
             let Some(rescaled) = shape_run(text, face, request, cx) else {
-                return Err(run);
+                // A recorded failure ends the update; a run without a line
+                // is unmeasured.
+                return Err(cx.failure.is_none().then_some(run));
             };
             let Some(rescaled_box) = measure(&rescaled, cx.images) else {
                 break;
@@ -963,7 +974,8 @@ pub(super) fn cached_shape<'s>(
     let (shaped, translate, stretch) = match constraint_for(text, &shaped) {
         Some(constraint) => match fit_run(target_run, layout, cx, shaped, translate, constraint) {
             Ok(fitted) => (fitted.run, fitted.translate, fitted.stretch),
-            Err(shaped) => {
+            Err(None) => return Cow::Borrowed(&[]),
+            Err(Some(shaped)) => {
                 debug!("bevy_terminal: {text:?} could not be measured; drawn unconstrained");
                 (shaped, translate + centered, None)
             }
@@ -1144,6 +1156,67 @@ mod tests {
         );
         let (_, ink) = unatlased(&readable, rect);
         assert_eq!((ink.left, ink.right), (1.0, 2.0));
+    }
+
+    #[test]
+    fn a_failed_rescale_is_not_mistaken_for_an_unmeasured_run() {
+        use super::super::metrics::{physical_config, refine_metrics, resolve_metrics};
+        use super::super::{TerminalPlugin, TextResources};
+        use crate::render::{FontFaces, TerminalSizing};
+        use bevy::ecs::system::SystemState;
+        let mut app = App::new();
+        app.add_plugins((
+            MinimalPlugins,
+            bevy::asset::AssetPlugin::default(),
+            bevy::text::TextPlugin,
+            TerminalPlugin,
+        ))
+        .init_asset::<Image>();
+        let font = app
+            .world_mut()
+            .resource_mut::<Assets<Font>>()
+            .add(Font::from_bytes(
+                include_bytes!("../../../assets/fonts/fidelity/FidelityWideSymbols.ttf").to_vec(),
+            ));
+        for _ in 0..3 {
+            app.update();
+        }
+        let config = TerminalRenderConfig {
+            font: FontFaces::regular(font),
+            sizing: TerminalSizing::Fixed {
+                cell_size: Vec2::new(11.0, 22.0),
+                font_size: 20.0,
+            },
+            ..default()
+        };
+        let mut resources = SystemState::<TextResources>::new(app.world_mut());
+        let mut text = resources.get_mut(app.world_mut()).unwrap();
+        let mut cx = text.context();
+        let requested = physical_config(resolve_metrics(&config, None), 1.0);
+        let raster = refine_metrics(&config, None, requested, &mut cx);
+        let layout = RunLayout {
+            config: &config,
+            raster,
+            viewport: Vec2::splat(4096.0),
+        };
+        let target = Run {
+            text: "↔",
+            face: Face::Regular,
+            columns: 1,
+        };
+        let fit = |cx: &mut TextContext<'_>, failed: bool| {
+            let run = shape_run(target.text, target.face, layout, cx).unwrap();
+            // What shaping it again sees once shaping has failed.
+            if failed {
+                cx.failure = Some(ShapingFailure::AtlasUnavailable {
+                    fonts: Box::new(config.font.clone()),
+                });
+            }
+            fit_run(target, layout, cx, run, Vec2::ZERO, Constraint::SYMBOL)
+        };
+        // The double-width arrow is shaped again to fit its one cell.
+        assert!(fit(&mut cx, false).is_ok());
+        assert!(matches!(fit(&mut cx, true), Err(None)));
     }
 
     #[test]
