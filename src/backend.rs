@@ -295,7 +295,9 @@ fn translate_cell(cell: &Cell) -> TerminalCell {
     let symbol = printable(cell.symbol());
     let width = match cell.diff_option {
         CellDiffOption::ForcedWidth(width) => width.get(),
-        _ => symbol.cell_width(),
+        CellDiffOption::None | CellDiffOption::Skip | CellDiffOption::AlwaysUpdate => {
+            symbol.cell_width()
+        }
     };
     TerminalCell::wide(&symbol, width).with_style(style)
 }
@@ -475,11 +477,18 @@ impl Backend for RatatuiBackend {
             self.written = None;
             self.grid.scroll_up(0..size.height, line_count - rows_below);
         }
-        self.grid.set_cursor_position((
-            cursor.x.saturating_add(1),
-            cursor.y.saturating_add(line_count),
-        ));
-        self.keep_cursor(self.grid.cursor_position());
+        // The live cursor moves from where this grid holds it, and the kept
+        // one from where it was put, so a resize back still finds it there.
+        let advance = |position: CellPosition| {
+            CellPosition::new(
+                position.x.saturating_add(1),
+                position.y.saturating_add(line_count),
+            )
+        };
+        self.grid.set_cursor_position(advance(cursor));
+        if let Some((_, kept)) = &mut self.written {
+            *kept = advance(*kept);
+        }
         Ok(())
     }
 
@@ -1005,6 +1014,28 @@ mod tests {
         assert_eq!(backend.get_cursor_position().unwrap(), Position::new(1, 1));
         backend.resize(6, 3);
         assert_eq!(backend.get_cursor_position().unwrap(), Position::new(4, 1));
+        // Appending without scrolling moves the kept cursor from where it was
+        // put, not from where the smaller grid clamped it.
+        let mut backend = RatatuiBackend::new(6, 3);
+        backend.set_cursor_position((5, 2)).unwrap();
+        backend.resize(3, 1);
+        backend.append_lines(0).unwrap();
+        backend.resize(6, 3);
+        assert_eq!(backend.get_cursor_position().unwrap(), Position::new(5, 2));
+        backend.set_cursor_position((1, 0)).unwrap();
+        backend.resize(3, 2);
+        backend.append_lines(1).unwrap();
+        assert_eq!(backend.get_cursor_position().unwrap(), Position::new(2, 1));
+        backend.resize(6, 3);
+        assert_eq!(backend.get_cursor_position().unwrap(), Position::new(2, 1));
+        // Appending enough to scroll ends restoring the frame.
+        draw_text(&mut backend, "ABCDEF", 6);
+        backend.set_cursor_position((0, 2)).unwrap();
+        backend.resize(6, 1);
+        backend.append_lines(1).unwrap();
+        backend.resize(6, 3);
+        assert_eq!(backend.grid().to_string(), "      \n      \n      ");
+        assert_eq!(backend.get_cursor_position().unwrap(), Position::new(1, 0));
         // Asking for more than the grid can hold changes nothing and keeps no copy.
         let mut backend = RatatuiBackend::new(1024, 1024);
         backend.resize(1024, 1025);
