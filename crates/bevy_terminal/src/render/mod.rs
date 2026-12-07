@@ -12,7 +12,7 @@ use bevy::{
 
 use crate::{
     grid::TerminalGrid,
-    scene::{StyleFlags, TerminalCell},
+    scene::{CellPosition, StyleFlags, TerminalCell},
 };
 
 mod batch;
@@ -381,8 +381,11 @@ fn pixel_rect(x: f32, y: f32, width: f32, height: f32) -> Rect {
     }
 }
 
-fn cursor_should_be_visible(grid: &TerminalGrid) -> bool {
-    grid.cursor_visible() && grid.size().contains(grid.cursor_position())
+/// Where the grid asks for its cursor to be drawn: `None` when it is hidden or
+/// outside the grid. Blink phases are separate.
+fn visible_cursor(grid: &TerminalGrid) -> Option<CellPosition> {
+    let position = grid.cursor_position();
+    (grid.cursor_visible() && grid.size().contains(position)).then_some(position)
 }
 
 fn blink_hidden(elapsed: f64, frequency_hz: Option<f32>) -> bool {

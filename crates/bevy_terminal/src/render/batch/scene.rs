@@ -8,8 +8,7 @@ use super::shaping::{
 use super::sprite::{self, sprite_codepoint};
 use super::{
     BatchScene, Blend, BlinkPhases, DrawBatch, Palette, QuadInstance, RasterMetrics, ResolvedStyle,
-    TerminalRenderConfig, TerminalStats, TextContext, cursor_should_be_visible,
-    terminal_pixel_size,
+    TerminalRenderConfig, TerminalStats, TextContext, terminal_pixel_size, visible_cursor,
 };
 use crate::grid::TerminalGrid;
 use crate::scene::{StyleFlags, TerminalCell};
@@ -479,13 +478,12 @@ pub(super) fn build_scene(
     quads.extend(primary_atlas, Blend::Alpha, decorations.iter().copied());
     let mut solid_quads = background_quads + decorations.len();
 
-    if cursor_should_be_visible(grid)
+    if let Some(position) = visible_cursor(grid)
         && !blink.cursor_hidden
         && painting
-            .get(usize::from(grid.cursor_position().y))
+            .get(usize::from(position.y))
             .is_some_and(|paint| paint.repaint)
     {
-        let position = grid.cursor_position();
         let cell = raster.cell_size;
         let thickness = raster.scale.round().max(1.0) * 2.0;
         // How far below its cell's top the cursor starts, and its size.

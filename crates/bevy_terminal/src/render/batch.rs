@@ -48,7 +48,7 @@ use bevy::{
 use super::{
     CellGeometry, Face, Palette, ResolvedStyle, TerminalFailure, TerminalGeometry,
     TerminalRenderConfig, TerminalSource, TerminalStats, TerminalStatus, TerminalTexture,
-    cursor_should_be_visible, text_font,
+    text_font, visible_cursor,
 };
 use crate::{
     grid::TerminalGrid,
@@ -526,9 +526,8 @@ struct Drawn {
     grid: u64,
     revision: u64,
     size: GridSize,
-    cursor: CellPosition,
-    /// Whether the cursor was shown.
-    cursor_shown: bool,
+    /// Where the cursor was drawn, unless the grid hid it.
+    cursor: Option<CellPosition>,
 }
 
 impl Drawn {
@@ -537,8 +536,7 @@ impl Drawn {
             grid: grid.identity(),
             revision: grid.revision(),
             size: grid.size(),
-            cursor: grid.cursor_position(),
-            cursor_shown: cursor_should_be_visible(grid),
+            cursor: visible_cursor(grid),
         }
     }
 }
@@ -1175,7 +1173,7 @@ fn sync_terminal(
         || blink.rapid_hidden != retained.blink.rapid_hidden)
         && retained.rows.blinking().next().is_some();
     let cursor_blink_changed = blink.cursor_hidden != retained.blink.cursor_hidden
-        && retained.drawn.is_some_and(|drawn| drawn.cursor_shown);
+        && retained.drawn.is_some_and(|drawn| drawn.cursor.is_some());
     let now = Drawn::of(grid);
     // Another configuration, glyph cache, grid or size repaints every row.
     let repaint = match retained.drawn {
@@ -1189,10 +1187,9 @@ fn sync_terminal(
             }
             rows.clear();
             rows.extend(grid.rows_changed_since(drawn.revision));
-            if drawn.cursor != now.cursor || drawn.cursor_shown != now.cursor_shown {
-                rows.extend([drawn.cursor.y, now.cursor.y]);
-            } else if cursor_blink_changed {
-                rows.push(now.cursor.y);
+            // Only drawn cursors damage rows: a hidden one moves unseen.
+            if drawn.cursor != now.cursor || cursor_blink_changed {
+                rows.extend(drawn.cursor.into_iter().chain(now.cursor).map(|at| at.y));
             }
             if text_blink_changed {
                 rows.extend(retained.rows.blinking());
@@ -1202,6 +1199,7 @@ fn sync_terminal(
             rows.dedup();
             if rows.is_empty() {
                 retained.drawn = Some(now);
+                retained.blink = blink;
                 return Ok(None);
             }
             // Extraction can be delayed while a newly created output or glyph atlas reaches the

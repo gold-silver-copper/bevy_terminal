@@ -2098,7 +2098,8 @@ fn delayed_scenes_coalesce_completely_and_removed_renderers_release_state() {
             .contains_key(&target)
     };
     assert!(!queued(&app), "an unchanged frame is not upgraded");
-    // Once drawn, moving the cursor repaints its old and new rows alone.
+    // Once drawn, showing the cursor elsewhere repaints its new row alone:
+    // the hidden cursor drew nothing on its old one.
     let state = app.world().get::<BatchMainState>(entity).unwrap();
     state.submissions.acknowledge();
     {
@@ -2111,7 +2112,7 @@ fn delayed_scenes_coalesce_completely_and_removed_renderers_release_state() {
     collect_batch_scenes(app.world_mut(), &mut pending);
     assert!(!pending.scenes[&target].clear);
     let stats = app.world().get::<TerminalStats>(entity).unwrap();
-    assert_eq!(stats.changed_rows, 2);
+    assert_eq!(stats.changed_rows, 1);
 
     for width in [8, 2, 6] {
         {
@@ -2205,6 +2206,45 @@ fn blink_phases_only_rebuild_blinking_content() {
     app.update();
     let stopped = *app.world().get::<TerminalStats>(entity).unwrap();
     assert_eq!(stopped.changed_rows, 1, "{stopped}");
+}
+
+#[test]
+fn only_drawn_cursor_positions_damage_rows() {
+    let mut app = timed_app();
+    let entity = app.world_mut().spawn(TerminalGrid::new((4, 3))).id();
+    for _ in 0..4 {
+        app.update();
+    }
+    drain_pending(&mut app);
+    let changed_rows = |app: &App| {
+        app.world()
+            .get::<TerminalStats>(entity)
+            .unwrap()
+            .changed_rows
+    };
+    // A hidden cursor moving as the cursor phase flips draws nothing, and
+    // the flip is still recorded.
+    advance(&mut app, 0.6);
+    grid(&mut app, entity).set_cursor_position((1, 1));
+    app.update();
+    assert!(queued(app.world(), entity).is_none());
+    assert_eq!(changed_rows(&app), 0);
+    let state = app.world().get::<BatchMainState>(entity).unwrap();
+    assert!(
+        state.retained.blink.cursor_hidden,
+        "the drawn phase is kept"
+    );
+    let revision = app.world().get::<TerminalGrid>(entity).unwrap().revision();
+    assert_eq!(state.drawn_revision(), Some(revision));
+    // Showing it on its new row repaints that row alone.
+    grid(&mut app, entity).set_cursor_visible(true);
+    app.update();
+    assert_eq!(changed_rows(&app), 1);
+    drain_pending(&mut app);
+    // Moving a shown cursor repaints the rows it leaves and enters.
+    grid(&mut app, entity).set_cursor_position((2, 2));
+    app.update();
+    assert_eq!(changed_rows(&app), 2);
 }
 
 #[test]
