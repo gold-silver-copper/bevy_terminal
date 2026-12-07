@@ -1219,7 +1219,7 @@ fn sync_terminal(
 
     #[cfg(feature = "timings")]
     let scene_start = Instant::now();
-    let input = SceneInput {
+    let mut input = SceneInput {
         grid,
         config,
         palette,
@@ -1229,28 +1229,10 @@ fn sync_terminal(
         blink,
     };
     let mut cx = text.context();
-    let mut scene = build_scene(
-        input,
-        &mut cx,
-        shapes,
-        glyph_atlas,
-        scratch,
-        &mut retained.rows,
-        stats,
-    );
-    // The atlas filled up: start it afresh, larger while it can grow, with
-    // only what this frame shows. Glyphs that do not fit the largest atlas
-    // are drawn from Bevy's atlases.
-    let mut rebuild = glyph_atlas.overflowed;
-    while rebuild {
-        debug!("bevy_terminal: glyph atlas full; rebuilding it for the current frame");
-        shapes.clear();
-        let grew = glyph_atlas.restart();
-        scene = build_scene(
-            SceneInput {
-                repaint: Repaint::Full,
-                ..input
-            },
+    let mut last = false;
+    let mut scene = loop {
+        let scene = build_scene(
+            input,
             &mut cx,
             shapes,
             glyph_atlas,
@@ -1258,8 +1240,18 @@ fn sync_terminal(
             &mut retained.rows,
             stats,
         );
-        rebuild = grew && glyph_atlas.overflowed;
-    }
+        // A failed scene is not drawn, so it is not rebuilt either.
+        if last || !glyph_atlas.overflowed || cx.failure.is_some() {
+            break scene;
+        }
+        // The atlas filled up: start it afresh, larger while it can grow,
+        // with only what this frame shows. Glyphs that do not fit the
+        // largest atlas are drawn from Bevy's atlases.
+        debug!("bevy_terminal: glyph atlas full; rebuilding it for the current frame");
+        shapes.clear();
+        last = !glyph_atlas.restart();
+        input.repaint = Repaint::Full;
+    };
     // An overflow is this update's alone: only a glyph that does not fit
     // later starts the atlas afresh again.
     glyph_atlas.overflowed = false;

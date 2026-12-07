@@ -328,6 +328,84 @@ fn failed_advance_discards_previous_measurement_and_pending_content() {
     assert!(stats.shape_misses > 0);
 }
 
+/// A scene that failed to shape is not rebuilt, even when it also filled the
+/// atlas: the atlas is not restarted for it, nothing is submitted, and the
+/// next update draws.
+#[test]
+fn a_failed_scene_that_overflows_the_atlas_is_not_rebuilt() {
+    use bevy::ecs::system::SystemState;
+    let mut app = text_app();
+    let mut grid = TerminalGrid::new((2, 1));
+    write_text(&mut grid, "A");
+    let entity = app.world_mut().spawn(grid.clone()).id();
+    for _ in 0..4 {
+        app.update();
+    }
+    let config = app
+        .world()
+        .get::<TerminalRenderConfig>(entity)
+        .unwrap()
+        .clone();
+    let mut state = app
+        .world_mut()
+        .entity_mut(entity)
+        .take::<BatchMainState>()
+        .unwrap();
+    let output = state.output.id();
+    let mut queue = std::mem::take(&mut *app.world_mut().resource_mut::<SceneQueue>());
+    queue.scenes.clear();
+    let mut resources = SystemState::<TextResources>::new(app.world_mut());
+    let mut text = resources.get_mut(app.world_mut()).unwrap();
+    // "A" is shaped again from a Bevy atlas that has gone, while a sprite
+    // finds no room left in the terminal's atlas.
+    let atlases = text.font_atlas_set.values().flatten();
+    let textures: Vec<_> = atlases.map(|atlas| atlas.texture.id()).collect();
+    let removed: Vec<_> = (textures.into_iter())
+        .map(|id| (id, text.images.remove(id).unwrap()))
+        .collect();
+    assert!(!removed.is_empty());
+    state.shapes.clear();
+    let size = state.glyph_atlas.size;
+    assert!(size < GLYPH_ATLAS_SIZE, "the atlas could grow");
+    state.glyph_atlas.cursor = UVec2::new(1, size - 4);
+    state.glyph_atlas.row_height = 3;
+    grid.set_cell((1, 0), &TerminalCell::new("\u{2592}"));
+    let input = || SyncInput {
+        config: &config,
+        config_changed: false,
+        elapsed: 0.0,
+        texture_limit: 8192,
+    };
+    let mut stats = TerminalStats::default();
+    let result = sync_terminal(
+        &grid,
+        input(),
+        &mut state,
+        &mut stats,
+        &mut text,
+        &mut queue,
+    );
+    assert!(matches!(result, Err(SyncError::Shaping(_))), "{result:?}");
+    assert_eq!(state.glyph_atlas.size, size, "the atlas was not restarted");
+    assert!(!state.glyph_atlas.overflowed);
+    assert!(queue.scene(output).is_none());
+
+    state.invalidate(&mut queue);
+    for (id, image) in removed {
+        text.images.insert(id, image).unwrap();
+    }
+    let result = sync_terminal(
+        &grid,
+        input(),
+        &mut state,
+        &mut stats,
+        &mut text,
+        &mut queue,
+    );
+    assert!(matches!(result, Ok(Some(_))), "{result:?}");
+    assert!(queue.scene(output).is_some());
+}
+
 #[test]
 fn the_output_image_is_resized_against_its_real_size() {
     let mut app = text_app();
