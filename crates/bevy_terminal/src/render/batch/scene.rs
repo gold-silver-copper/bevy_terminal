@@ -301,6 +301,8 @@ pub(super) fn build_scene(
         },
         styles: &mut *styles,
         styles_row: None,
+        prev_runs,
+        current_runs,
         #[cfg(test)]
         probe: probe_glyphs,
     };
@@ -321,15 +323,7 @@ pub(super) fn build_scene(
             continue;
         };
         paint.painted = true;
-        current_runs.clear();
-        painter.backgrounds(
-            row,
-            background_rects,
-            prev_runs,
-            current_runs,
-            &mut paint.backgrounds,
-        );
-        std::mem::swap(prev_runs, current_runs);
+        painter.backgrounds(row, background_rects, &mut paint.backgrounds);
         let first = placed.len();
         painter.cells(row, placed, Some(decorations));
         let row_top = f32::from(row) * cell_height;
@@ -354,13 +348,7 @@ pub(super) fn build_scene(
     let mut reordered = false;
     for (row, paint) in (0..height).zip(painting.iter_mut()) {
         if paint.repaint && !paint.painted {
-            painter.backgrounds(
-                row,
-                background_rects,
-                prev_runs,
-                current_runs,
-                &mut paint.backgrounds,
-            );
+            painter.backgrounds(row, background_rects, &mut paint.backgrounds);
             painter.cells(row, placed, Some(decorations));
             paint.painted = true;
             reordered = true;
@@ -565,6 +553,10 @@ struct RowPainter<'a, 'w> {
     styles: &'a mut Vec<ResolvedStyle>,
     /// The row `styles` currently holds.
     styles_row: Option<u16>,
+    /// The previous row's background runs, which a full scene's runs merge
+    /// with, and the current row's.
+    prev_runs: &'a mut Vec<usize>,
+    current_runs: &'a mut Vec<usize>,
     #[cfg(test)]
     probe: Option<&'a mut Vec<super::probe::ProbeGlyph>>,
 }
@@ -590,8 +582,6 @@ impl RowPainter<'_, '_> {
         &mut self,
         row: u16,
         rects: &mut Vec<(Rect, LinearRgba)>,
-        mut prev_runs: &[usize],
-        current_runs: &mut Vec<usize>,
         luminances: &mut Vec<BackgroundRun>,
     ) {
         let raster = self.raster;
@@ -611,6 +601,8 @@ impl RowPainter<'_, '_> {
             ));
         }
         self.resolve_styles(row);
+        self.current_runs.clear();
+        let mut prev_runs = &self.prev_runs[..];
         let mut start = 0;
         for run in self.styles.chunk_by(|a, b| a.background == b.background) {
             let Some(color) = run.first().map(|style| style.background) else {
@@ -641,13 +633,20 @@ impl RowPainter<'_, '_> {
                     raster.cell_size.y,
                 );
                 if self.full {
-                    merge_background_rect(rects, &mut prev_runs, current_runs, geometry, color);
+                    merge_background_rect(
+                        rects,
+                        &mut prev_runs,
+                        self.current_runs,
+                        geometry,
+                        color,
+                    );
                 } else {
                     rects.push((geometry, color));
                 }
             }
             start = end;
         }
+        std::mem::swap(self.prev_runs, self.current_runs);
     }
 
     /// Places `row`'s glyphs into `placed`; with `decorations`, also records
@@ -859,10 +858,6 @@ pub(super) fn luminance(color: impl Into<LinearRgba>) -> f32 {
 /// grid graphics), adjusting its atlas coordinates so the visible texels stay
 /// in place.
 pub(super) fn clip_glyph_to_row(glyph: Rect, uv: Vec4, cell: Rect) -> Option<(Rect, Vec4)> {
-    if glyph.width() <= 0.0 || glyph.height() <= 0.0 || cell.width() <= 0.0 || cell.height() <= 0.0
-    {
-        return None;
-    }
     let clipped = glyph.intersect(cell);
     if clipped.is_empty() {
         return None;

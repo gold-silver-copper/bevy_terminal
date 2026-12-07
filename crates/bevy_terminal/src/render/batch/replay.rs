@@ -198,6 +198,8 @@ pub(super) struct Replay {
     pub(super) atlas: Atlas,
     pub(super) scenes: usize,
     pub(super) partial_scenes: usize,
+    /// The scene the last step replayed.
+    pub(super) last: Option<BatchScene>,
 }
 
 impl Replay {
@@ -237,6 +239,7 @@ impl Replay {
             atlas: Atlas::default(),
             scenes: 0,
             partial_scenes: 0,
+            last: None,
         };
         for _ in 0..6 {
             replay.step();
@@ -273,6 +276,7 @@ impl Replay {
         let images = self.app.world().resource::<Assets<Image>>();
         self.atlas.upload(&scene);
         self.canvas.apply(&scene, &self.atlas, images);
+        self.last = Some(scene);
     }
 
     /// The canvas a full scene of the current grid produces, built with
@@ -766,4 +770,127 @@ fn decorations_stay_inside_their_row() {
     replay.assert_matches_full("decorated");
     replay.write(0, "    ", TerminalStyle::new());
     replay.assert_matches_full("plain again");
+}
+
+/// The last scene's replacing quads (background runs and band clears) in
+/// paint order, in cells, with whether each is a full-width theme clear.
+fn background_cells(replay: &Replay) -> Vec<(IRect, bool)> {
+    let state = replay
+        .app
+        .world()
+        .get::<BatchMainState>(replay.entity)
+        .unwrap();
+    let cell = state.raster().cell_size;
+    let theme = state.palette.background.linear.to_f32_array();
+    let scene = replay.last.as_ref().expect("a scene was replayed");
+    let size = scene.destination_size.as_vec2();
+    let columns = (size.x / cell.x).round() as i32;
+    scene
+        .batches
+        .iter()
+        .filter(|batch| batch.blend == Blend::Replace)
+        .flat_map(|batch| &scene.instances[batch.start as usize..][..batch.count as usize])
+        .map(|quad| {
+            let f = quad.floats();
+            let min = Vec2::new((f[0] + 1.0) / 2.0 * size.x, (1.0 - f[1]) / 2.0 * size.y);
+            let max = Vec2::new((f[2] + 1.0) / 2.0 * size.x, (1.0 - f[3]) / 2.0 * size.y);
+            let rect = IRect::from_corners(
+                (min / cell).round().as_ivec2(),
+                (max / cell).round().as_ivec2(),
+            );
+            let clear = rect.min.x == 0 && rect.max.x == columns && f[8..12] == theme;
+            (rect, clear)
+        })
+        .collect()
+}
+
+/// A full scene merges a background run into the identical, aligned run of
+/// the row above; a gap, another color or a shifted span starts a new quad.
+/// A partial scene clears each repainted row before its own runs and merges
+/// nothing across rows, including rows repainted because old ink reached them.
+#[test]
+fn backgrounds_merge_across_rows_only_in_full_scenes() {
+    let mut replay = Replay::new(
+        "cascadia-mono",
+        (10, 7),
+        TerminalSizing::FromFont {
+            font_size: 24.0,
+            line_height: 0.85,
+        },
+        1.0,
+    );
+    let tall = "Ẫ\u{302}\u{303}ǺZ\u{302}\u{303}\u{304}ع ح q\u{307}\u{328}";
+    let (red, green) = (background(200, 30, 30), background(30, 200, 30));
+    let spans = [
+        (0, 0..3, red),
+        (1, 0..3, red),
+        (2, 1..4, red),
+        (3, 1..4, green),
+        (5, 1..4, green),
+    ];
+    let mut grid = TerminalGrid::new((10, 7));
+    grid.set_cursor_visible(false);
+    for (row, columns, style) in spans {
+        for column in columns {
+            grid.set_cell((column, row), &TerminalCell::new(" ").with_style(style));
+        }
+    }
+    replay
+        .app
+        .world_mut()
+        .entity_mut(replay.entity)
+        .insert(grid);
+    replay.assert_matches_full("full scene");
+    let cells = |x0, y0, x1, y1| (IRect::new(x0, y0, x1, y1), false);
+    assert_eq!(
+        background_cells(&replay),
+        [
+            cells(0, 0, 3, 2),
+            cells(1, 2, 4, 3),
+            cells(1, 3, 4, 4),
+            cells(1, 5, 4, 6)
+        ]
+    );
+
+    // Both identical runs repaint: each row is cleared before its own run.
+    for row in [0, 1] {
+        replay.grid().set_cell((9, row), &TerminalCell::new("x"));
+    }
+    replay.assert_matches_full("aligned rows repainted");
+    let band = |row| (IRect::new(0, row, 10, row + 1), true);
+    assert_eq!(
+        background_cells(&replay),
+        [band(0), cells(0, 0, 3, 1), band(1), cells(0, 1, 3, 2)]
+    );
+
+    // Ink overflowing row 3 repaints its neighbours too.
+    replay.write(3, tall, green);
+    replay.assert_matches_full("overflowing row rewritten");
+    let reach = replay
+        .app
+        .world()
+        .get::<BatchMainState>(replay.entity)
+        .unwrap()
+        .rows()
+        .reach(3);
+    assert!(reach.up >= 1 && reach.down >= 1, "{reach:?}");
+    replay.write(3, "plain", green);
+    replay.assert_matches_full("overflow removed");
+    let quads = background_cells(&replay);
+    let mut rows = Vec::new();
+    for (rect, clear) in &quads {
+        assert_eq!(rect.height(), 1, "no run spans rows: {quads:?}");
+        if *clear {
+            rows.push(rect.min.y);
+        } else {
+            assert_eq!(
+                rows.last(),
+                Some(&rect.min.y),
+                "a run follows its row's clear: {quads:?}"
+            );
+        }
+    }
+    for row in [2, 3, 4] {
+        assert!(rows.contains(&row), "row {row} repainted: {quads:?}");
+    }
 }

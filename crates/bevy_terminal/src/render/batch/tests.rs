@@ -2014,13 +2014,47 @@ fn glyph_bitmaps_are_clipped_to_their_row_band() {
     // past the glyph's own cell are kept.
     assert_eq!(clipped.0, pixel_rect(0.0, 3.0, 14.0, 7.0));
     assert!(clipped.1.abs_diff_eq(Vec4::new(0.2, 0.2, 0.9, 0.41), 1e-6));
+    let uv = Vec4::new(0.1, 0.2, 0.9, 0.8);
+    let cell = pixel_rect(0.0, 0.0, 10.0, 10.0);
+    let inverted = Rect {
+        min: Vec2::new(5.0, 5.0),
+        max: Vec2::new(1.0, 1.0),
+    };
+    // Disjoint, zero-sized, negative and inverted glyphs or cells clip to
+    // nothing rather than dividing by an empty extent.
+    for (glyph, band) in [
+        (pixel_rect(20.0, 20.0, 5.0, 5.0), cell),
+        (pixel_rect(2.0, 2.0, 0.0, 5.0), cell),
+        (pixel_rect(2.0, 2.0, 5.0, 0.0), cell),
+        (pixel_rect(2.0, 2.0, -3.0, 5.0), cell),
+        (inverted, cell),
+        (
+            pixel_rect(2.0, 2.0, 5.0, 5.0),
+            pixel_rect(0.0, 0.0, 0.0, 10.0),
+        ),
+        (
+            pixel_rect(2.0, 2.0, 5.0, 5.0),
+            pixel_rect(0.0, 0.0, 10.0, -1.0),
+        ),
+        (pixel_rect(2.0, 2.0, 5.0, 5.0), inverted),
+    ] {
+        assert_eq!(
+            clip_glyph_to_row(glyph, uv, band),
+            None,
+            "{glyph:?} in {band:?}"
+        );
+    }
+    // A nonempty intersection interpolates UVs linearly on both axes.
+    let (clipped, clipped_uv) = clip_glyph_to_row(
+        pixel_rect(0.0, 0.0, 20.0, 20.0),
+        uv,
+        pixel_rect(5.0, 10.0, 10.0, 5.0),
+    )
+    .unwrap();
+    assert_eq!(clipped, pixel_rect(5.0, 10.0, 10.0, 5.0));
     assert!(
-        clip_glyph_to_row(
-            pixel_rect(20.0, 20.0, 5.0, 5.0),
-            Vec4::ONE,
-            pixel_rect(0.0, 0.0, 10.0, 10.0),
-        )
-        .is_none()
+        clipped_uv.abs_diff_eq(Vec4::new(0.3, 0.5, 0.7, 0.65), 1e-6),
+        "{clipped_uv:?}"
     );
 }
 
