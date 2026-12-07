@@ -19,7 +19,7 @@ use bevy::{
             RenderPipelineDescriptor, Sampler, SamplerBindingType, SamplerDescriptor, ShaderStages,
             StoreOp, TexelCopyBufferLayout, TexelCopyTextureInfo, Texture, TextureAspect,
             TextureDescriptor, TextureDimension, TextureSampleType, TextureUsages,
-            TextureViewDescriptor, VertexAttribute, VertexFormat, VertexState, VertexStepMode,
+            TextureViewDescriptor, VertexFormat, VertexState, VertexStepMode,
             binding_types::{sampler, texture_2d},
         },
         renderer::{RenderContext, RenderDevice, RenderQueue},
@@ -94,21 +94,8 @@ pub(super) struct BatchPipelines {
 
 /// The instance layout: `QuadInstance`'s fields, in order.
 fn instance_layout() -> VertexBufferLayout {
-    let attribute = |format, offset, shader_location| VertexAttribute {
-        format,
-        offset,
-        shader_location,
-    };
-    VertexBufferLayout {
-        array_stride: size_of::<QuadInstance>() as u64,
-        step_mode: VertexStepMode::Instance,
-        attributes: vec![
-            attribute(VertexFormat::Float32x4, 0, 0),
-            attribute(VertexFormat::Float32x4, 16, 1),
-            attribute(VertexFormat::Float32x4, 32, 2),
-            attribute(VertexFormat::Float32, 48, 3),
-        ],
-    }
+    let (vec4, float) = (VertexFormat::Float32x4, VertexFormat::Float32);
+    VertexBufferLayout::from_vertex_formats(VertexStepMode::Instance, [vec4, vec4, vec4, float])
 }
 
 /// The main world's count of recreated render devices (`SceneQueue::device`).
@@ -236,22 +223,19 @@ fn upload_atlas(
         return;
     }
     let size = scene.atlas_size;
-    if atlases
-        .get(&scene.atlas)
-        .is_none_or(|atlas| atlas.texture.width() != size)
-    {
+    let create = || {
         let usage = TextureUsages::TEXTURE_BINDING | TextureUsages::COPY_DST;
         let texture = atlas_texture(device, size, usage);
         let bind_group = atlas_bind_group(device, layout, &texture, sampler);
-        let atlas = GpuAtlas {
+        GpuAtlas {
             texture,
             bind_group,
-        };
-        atlases.insert(scene.atlas, atlas);
-    }
-    let Some(atlas) = atlases.get(&scene.atlas) else {
-        return;
+        }
     };
+    let atlas = atlases.entry(scene.atlas).or_insert_with(create);
+    if atlas.texture.width() != size {
+        *atlas = create();
+    }
     // Entries are packed inside the atlas; one that is not would abort the
     // device's validation, so it is skipped instead.
     let inside = |upload: &&AtlasUpload| {
@@ -593,6 +577,28 @@ mod upload_tests {
             assert_eq!(clears, [1, 1, 1, 1, 0]);
             assert_eq!(completions, [1, 1, 1, 1, 0]);
         }
+    }
+
+    #[test]
+    fn instance_layout_matches_the_uploaded_quad() {
+        let layout = instance_layout();
+        assert_eq!(layout.step_mode, VertexStepMode::Instance);
+        let attributes: Vec<_> = layout
+            .attributes
+            .iter()
+            .map(|a| (a.shader_location, a.format, a.offset))
+            .collect();
+        assert_eq!(
+            attributes,
+            [
+                (0, VertexFormat::Float32x4, 0),
+                (1, VertexFormat::Float32x4, 16),
+                (2, VertexFormat::Float32x4, 32),
+                (3, VertexFormat::Float32, 48),
+            ]
+        );
+        assert_eq!(layout.array_stride, size_of::<QuadInstance>() as u64);
+        assert_eq!(layout.array_stride, size_of::<[f32; 13]>() as u64);
     }
 
     #[test]
