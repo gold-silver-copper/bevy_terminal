@@ -858,13 +858,7 @@ fn legacy_circles_use_their_own_centers_and_fill_styles() {
 fn legacy_blocks_and_box_corner_bars_align_to_their_edges() {
     let (w, h, t) = (18, 25, 2);
     let m = metrics(w, h, t);
-    let test = |codepoint, inside: &dyn Fn(u32, u32) -> bool| {
-        for (index, alpha) in cell_alpha(codepoint, m).into_iter().enumerate() {
-            let (x, y) = (index as u32 % w, index as u32 / w);
-            assert_eq!(alpha != 0, inside(x, y), "U+{codepoint:X} at ({x}, {y})");
-        }
-    };
-    // Blocks round their size first, then align the rectangle.
+    // Blocks round their size first, then align the trimmed opaque rectangle.
     let (bw, bh) = (w / 2, h.div_ceil(2));
     for (i, (left, top)) in [
         ((w - bw) / 2, 0),
@@ -875,19 +869,29 @@ fn legacy_blocks_and_box_corner_bars_align_to_their_edges() {
     .into_iter()
     .enumerate()
     {
-        test(0x1fbe4 + i as u32, &|x, y| {
-            (left..left + bw).contains(&x) && (top..top + bh).contains(&y)
-        });
+        let sprite = draw(0x1fbe4 + i as u32, m).expect("block sprite");
+        assert_eq!(
+            (sprite.offset, sprite.size),
+            (IVec2::new(left as i32, top as i32), UVec2::new(bw, bh)),
+            "U+{:X}",
+            0x1fbe4 + i as u32
+        );
+        assert!(sprite.alpha.iter().all(|&a| a == 255));
     }
-    let mid = (h - t) / 2;
-    test(0x1cc1b, &|x, y| {
-        (mid..mid + t).contains(&y) || (x >= w - t && y < h / 2)
-    });
-    test(0x1cc1c, &|x, y| {
-        (mid..mid + t).contains(&y) || (x >= w - t && y >= h / 2)
-    });
-    test(0x1cc1d, &|x, y| y < t || (x < t && y < h / 2));
-    test(0x1cc1e, &|x, y| y >= h - t || (x < t && y >= h / 2));
+    let check_bars = |codepoint, bars: &[(i32, i32, i32, i32)]| {
+        let mut expected = Canvas::new(w, h);
+        for &(x0, y0, x1, y1) in bars {
+            expected.box_(x0, y0, x1, y1, Shade::On);
+        }
+        assert!(draw(codepoint, m) == expected.finish(), "U+{codepoint:X}");
+    };
+    let (wi, hi, ti) = (w as i32, h as i32, t as i32);
+    let mid = (hi - ti) / 2;
+    let half = hi / 2;
+    check_bars(0x1cc1b, &[(0, mid, wi, mid + ti), (wi - ti, 0, wi, half)]);
+    check_bars(0x1cc1c, &[(0, mid, wi, mid + ti), (wi - ti, half, wi, hi)]);
+    check_bars(0x1cc1d, &[(0, 0, wi, ti), (0, 0, ti, half)]);
+    check_bars(0x1cc1e, &[(0, hi - ti, wi, hi), (0, half, ti, hi)]);
 }
 
 #[test]

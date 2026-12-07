@@ -7,6 +7,7 @@ use super::{
     TerminalStats, TextContext, text_font,
 };
 use bevy::{
+    math::DVec2,
     platform::collections::HashMap,
     prelude::*,
     text::{
@@ -260,12 +261,12 @@ pub(super) struct SourceGlyph {
 /// The texels `rect` samples in a `size` texture: `None` unless its edges
 /// are whole texels, in order, inside the texture.
 pub(super) fn texel_rect(rect: Rect, size: UVec2) -> Option<URect> {
-    let whole = |edge: Vec2| edge == edge.round();
-    let inside = Vec2::ZERO.cmple(rect.min).all()
-        && rect.min.cmple(rect.max).all()
-        && rect.max.cmple(size.as_vec2()).all();
-    (inside && whole(rect.min) && whole(rect.max))
-        .then(|| URect::from_corners(rect.min.as_uvec2(), rect.max.as_uvec2()))
+    let (min, max) = (rect.min.as_dvec2(), rect.max.as_dvec2());
+    let whole = |edge: DVec2| edge == edge.round();
+    let inside =
+        DVec2::ZERO.cmple(min).all() && min.cmple(max).all() && max.cmple(size.as_dvec2()).all();
+    (inside && whole(min) && whole(max))
+        .then(|| URect::from_corners(min.as_uvec2(), max.as_uvec2()))
 }
 
 /// The RGBA8 pixels of `rect` in `image`: `None` unless the CPU holds them,
@@ -278,13 +279,26 @@ pub(super) fn texels(image: &Image, rect: URect) -> Option<Vec<u8>> {
     if !(rect.min.cmple(rect.max).all() && rect.max.cmple(image.size()).all()) {
         return None;
     }
-    // Each row stays inside its own image row.
-    let stride = image.width() as usize * 4;
-    let (left, right) = (rect.min.x as usize * 4, rect.max.x as usize * 4);
-    let mut pixels = Vec::with_capacity((right - left) * rect.height() as usize);
-    for y in rect.min.y as usize..rect.max.y as usize {
+    // Each row stays inside its own image row, and the final row must fit
+    // before allocating.
+    let stride = usize::try_from(image.width()).ok()?.checked_mul(4)?;
+    let left = usize::try_from(rect.min.x).ok()?.checked_mul(4)?;
+    let right = usize::try_from(rect.max.x).ok()?.checked_mul(4)?;
+    let height = usize::try_from(rect.height()).ok()?;
+    if height == 0 {
+        return Some(Vec::new());
+    }
+    let last_end = usize::try_from(rect.max.y - 1)
+        .ok()?
+        .checked_mul(stride)?
+        .checked_add(right)?;
+    if last_end > data.len() {
+        return None;
+    }
+    let mut pixels = Vec::with_capacity((right - left).checked_mul(height)?);
+    for y in usize::try_from(rect.min.y).ok()?..usize::try_from(rect.max.y).ok()? {
         let row = y.checked_mul(stride)?;
-        pixels.extend_from_slice(data.get(row + left..row + right)?);
+        pixels.extend_from_slice(data.get(row.checked_add(left)?..row.checked_add(right)?)?);
     }
     Some(pixels)
 }
@@ -1246,6 +1260,22 @@ mod tests {
             max: UVec2::ZERO,
         };
         assert_eq!(texels(&image, inverted), None);
+        // `f32` rounds 16_777_219 up to 16_777_220; exact comparison rejects
+        // the edge past the texture.
+        assert_eq!(
+            texel_rect(rect(0.0, 0.0, 16_777_220.0, 1.0), UVec2::new(16_777_219, 1)),
+            None
+        );
+        // A huge descriptor backed by an empty buffer returns `None` without
+        // panicking or allocating for the declared extent.
+        let mut oversized = alpha_image(1, 1, &[0]);
+        oversized.texture_descriptor.size = Extent3d {
+            width: 1 << 30,
+            height: 1 << 31,
+            depth_or_array_layers: 1,
+        };
+        oversized.data = Some(Vec::new());
+        assert_eq!(texels(&oversized, URect::new(0, 0, 1 << 30, 1 << 31)), None);
     }
 
     #[test]
@@ -1308,8 +1338,11 @@ mod tests {
             native.0, resampled.0,
             "an equal-size resample is its own entry"
         );
-        let uploaded: Vec<_> = atlas.uploads.iter().map(|u| &u.pixels[4..]).collect();
-        assert_eq!(uploaded, [[9, 9, 9, 0], [0, 0, 0, 0]]);
+        let source_pixels = texels(&image, source.rect).unwrap();
+        let expected_resampled = resample(&source_pixels, UVec2::new(2, 1), UVec2::new(2, 1));
+        assert_eq!(atlas.uploads[0].pixels, source_pixels);
+        assert_eq!(atlas.uploads[1].pixels, expected_resampled);
+        assert_ne!(atlas.uploads[0].pixels, atlas.uploads[1].pixels);
         // Hits copy nothing, even from a source no longer readable.
         image.data = None;
         assert_eq!(atlas.cache_glyph(source, None, &image), Some(native));

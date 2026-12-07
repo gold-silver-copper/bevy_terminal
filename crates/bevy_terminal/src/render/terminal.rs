@@ -149,7 +149,7 @@ impl CellGeometry {
     /// Returns the largest grid of these cells that fits `physical_size`
     /// pixels and a texture (at least 1×1, as [`grid_for`] bounds it, which
     /// is what a size that is negative or not a number gives). The texture
-    /// is a finite budget, so an infinite size fills it, where [`grid_for`]
+    /// is a finite budget, so a positive infinite size fills it, where [`grid_for`]
     /// alone, which has none, fits one cell. Whole pixels
     /// divide into whole cells exactly, which logical sizes do not at
     /// fractional scales: scale a logical size by [`Self::raster_scale`] only
