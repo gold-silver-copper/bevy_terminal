@@ -2247,6 +2247,122 @@ fn only_drawn_cursor_positions_damage_rows() {
     assert_eq!(changed_rows(&app), 2);
 }
 
+/// Statistics describe the scene submitted: a retried scene counts once, and
+/// an update that fails after building content reports only its attempts.
+#[test]
+fn stats_count_only_the_submitted_payload() {
+    let mut app = text_app();
+    let mut terminal = TerminalGrid::new((4, 2));
+    write_text(&mut terminal, "AB");
+    let entity = app.world_mut().spawn(terminal).id();
+    for _ in 0..4 {
+        app.update();
+    }
+    drain_pending(&mut app);
+    let stats = |app: &App| *app.world().get::<TerminalStats>(entity).unwrap();
+    let status = |app: &App| {
+        let output = app.world().get::<TerminalTexture>(entity).unwrap();
+        output.status.clone()
+    };
+    let payload = |stats: TerminalStats| {
+        let TerminalStats {
+            changed_rows,
+            solid_quads,
+            glyph_quads,
+            draw_batches,
+            ..
+        } = stats;
+        [changed_rows, solid_quads, glyph_quads, draw_batches]
+    };
+
+    // A row change that overflows the atlas is rebuilt in full; only that
+    // final scene counts.
+    {
+        let mut state = app.world_mut().get_mut::<BatchMainState>(entity).unwrap();
+        let size = state.glyph_atlas.size;
+        assert!(size < GLYPH_ATLAS_SIZE, "the atlas can grow");
+        state.glyph_atlas.cursor = UVec2::new(1, size - 4);
+        state.glyph_atlas.row_height = 3;
+    }
+    grid(&mut app, entity).set_cell((0, 1), &TerminalCell::new("\u{2592}"));
+    app.update();
+    let retried = stats(&app);
+    let scene = queued(app.world(), entity).expect("the retried scene");
+    assert!(scene.clear, "the retry repaints everything");
+    assert_eq!(retried.changed_rows, 2, "{retried}");
+    let quads = retried.solid_quads + retried.glyph_quads;
+    assert_eq!(quads as usize, scene.instances.len(), "{retried}");
+    drain_pending(&mut app);
+
+    // Shaping that fails after its row was laid out submits nothing.
+    let textures: Vec<_> = (app.world().resource::<FontAtlasSet>().values().flatten())
+        .map(|atlas| atlas.texture.id())
+        .collect();
+    let mut images = app.world_mut().resource_mut::<Assets<Image>>();
+    let removed: Vec<_> = (textures.into_iter())
+        .map(|id| (id, images.remove(id).unwrap()))
+        .collect();
+    assert!(!removed.is_empty());
+    (app.world_mut().get_mut::<BatchMainState>(entity).unwrap())
+        .shapes
+        .clear();
+    grid(&mut app, entity).set_cell((2, 0), &TerminalCell::new("A"));
+    app.update();
+    assert_eq!(
+        status(&app),
+        TerminalStatus::Failed(TerminalFailure::ShapingFailed)
+    );
+    assert!(queued(app.world(), entity).is_none());
+    let failed = stats(&app);
+    assert!(
+        failed.shape_misses > 0,
+        "attempts stay observable: {failed}"
+    );
+    assert_eq!(payload(failed), [0; 4], "{failed}");
+
+    // So does an output that cannot be sized after the scene was built: its
+    // image slot is freed in the assets the update sees.
+    let mut images = app.world_mut().resource_mut::<Assets<Image>>();
+    for (id, image) in removed {
+        images.insert(id, image).unwrap();
+    }
+    grid(&mut app, entity).set_cell((3, 0), &TerminalCell::new("D"));
+    app.update();
+    assert!(matches!(status(&app), TerminalStatus::Ready(_)));
+    drain_pending(&mut app);
+    let output = app
+        .world()
+        .get::<BatchMainState>(entity)
+        .unwrap()
+        .output
+        .id();
+    let mut other = App::new();
+    other
+        .add_plugins(bevy::asset::AssetPlugin::default())
+        .init_asset::<Image>();
+    let mut stale: Vec<Handle<Image>> = Vec::new();
+    while stale.last().is_none_or(|handle| handle.id() != output) {
+        assert!(stale.len() < 4096, "the output's slot is reached");
+        let mut images = other.world_mut().resource_mut::<Assets<Image>>();
+        stale.push(images.add(Image::default()));
+    }
+    drop(stale);
+    other.update();
+    let freed = other
+        .world_mut()
+        .remove_resource::<Assets<Image>>()
+        .unwrap();
+    *app.world_mut().resource_mut::<Assets<Image>>() = freed;
+    grid(&mut app, entity).set_cell((2, 0), &TerminalCell::new("B"));
+    app.update();
+    assert_eq!(
+        status(&app),
+        TerminalStatus::Failed(TerminalFailure::OutputUnavailable)
+    );
+    let unpublished = stats(&app);
+    assert_eq!(payload(unpublished), [0; 4], "{unpublished}");
+}
+
 #[test]
 fn full_rebuilds_merge_identical_backgrounds_vertically() {
     let mut app = text_app();

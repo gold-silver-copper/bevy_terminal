@@ -259,7 +259,8 @@ pub fn grid_for(logical_size: Vec2, cell_size: Vec2) -> GridSize {
 }
 
 /// Counters for the most recent scene update of one terminal; all zero on
-/// frames that produced no terminal work.
+/// frames that produced no terminal work. An update that fails submits no
+/// payload, so it reports only its shape misses (and scene time).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Component)]
 #[non_exhaustive]
 pub struct TerminalStats {

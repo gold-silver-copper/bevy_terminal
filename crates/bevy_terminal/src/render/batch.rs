@@ -1021,7 +1021,14 @@ fn sync_entity(
             queue,
         )
     };
-    // The one place a terminal's statistics, status and cell are written.
+    // The one place a terminal's statistics, status and cell are written. A
+    // failed update submitted nothing: its shape misses happened, its rows
+    // and quads were never drawn.
+    if result.is_err() {
+        next_stats.changed_rows = 0;
+        next_stats.solid_quads = 0;
+        next_stats.glyph_quads = 0;
+    }
     stats.set_if_neq(next_stats);
     let status = match result {
         Ok(Some(geometry)) => {
