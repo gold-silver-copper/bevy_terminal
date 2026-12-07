@@ -626,7 +626,7 @@ fn failed_advance_discards_previous_measurement_and_pending_content() {
     .unwrap();
     assert_eq!(geometry.as_ref(), output.measured());
     assert!(state.measure.raster.is_some());
-    assert!(queue.scene(output_id).unwrap().clear);
+    assert!(queue.scene(output_id).unwrap().clear.is_some());
     assert!(stats.shape_misses > 0);
 }
 
@@ -827,12 +827,12 @@ fn replacing_a_grid_with_equal_revision_refreshes_retained_content() {
     drain_pending(&mut app);
     app.world_mut().entity_mut(entity).insert(second);
     app.update();
-    assert!(queued(app.world(), entity).unwrap().clear);
+    assert!(queued(app.world(), entity).unwrap().clear.is_some());
     // ...and so does assigning one.
     drain_pending(&mut app);
     *grid(&mut app, entity) = third;
     app.update();
-    assert!(queued(app.world(), entity).unwrap().clear);
+    assert!(queued(app.world(), entity).unwrap().clear.is_some());
     assert_eq!(
         app.world().get::<TerminalTexture>(entity).unwrap().image,
         handle
@@ -1362,7 +1362,7 @@ fn ready_terminal_exposes_font_failure_and_recovers_with_the_same_image() {
     // keeping only the atlas entries it carried.
     let old = &pending.scenes[&image.id()];
     assert!(old.instances.is_empty() && old.batches.is_empty());
-    assert!(!old.clear && old.submission.is_none());
+    assert!(old.clear.is_none() && old.submission.is_none());
     app.world_mut()
         .resource_mut::<Assets<Font>>()
         .insert(replacement.id(), Font::from_bytes(Vec::new()))
@@ -2202,7 +2202,7 @@ fn delayed_scenes_coalesce_completely_and_removed_renderers_release_state() {
     app.update();
     collect_batch_scenes(app.world_mut(), &mut pending);
     assert!(
-        !pending.scenes[&target].clear,
+        pending.scenes[&target].clear.is_none(),
         "acknowledged base permits a partial repaint"
     );
 
@@ -2215,7 +2215,7 @@ fn delayed_scenes_coalesce_completely_and_removed_renderers_release_state() {
     app.update();
     collect_batch_scenes(app.world_mut(), &mut pending);
     assert_eq!(pending.scenes.len(), 1);
-    assert!(pending.scenes[&target].clear);
+    assert!(pending.scenes[&target].clear.is_some());
     assert_eq!(
         app.world()
             .get::<BatchMainState>(entity)
@@ -2257,7 +2257,7 @@ fn delayed_scenes_coalesce_completely_and_removed_renderers_release_state() {
     app.update();
     assert!(queued(&app));
     collect_batch_scenes(app.world_mut(), &mut pending);
-    assert!(!pending.scenes[&target].clear);
+    assert!(pending.scenes[&target].clear.is_none());
     let stats = app.world().get::<TerminalStats>(entity).unwrap();
     assert_eq!(stats.changed_rows, 1);
 
@@ -2269,7 +2269,7 @@ fn delayed_scenes_coalesce_completely_and_removed_renderers_release_state() {
         app.update();
         collect_batch_scenes(app.world_mut(), &mut pending);
         assert_eq!(pending.scenes.len(), 1);
-        assert!(pending.scenes[&target].clear);
+        assert!(pending.scenes[&target].clear.is_some());
         assert_eq!(
             pending.scenes[&target].destination_size,
             app.world()
@@ -2435,7 +2435,7 @@ fn stats_count_only_the_submitted_payload() {
     app.update();
     let retried = stats(&app);
     let scene = queued(app.world(), entity).expect("the retried scene");
-    assert!(scene.clear, "the retry repaints everything");
+    assert!(scene.clear.is_some(), "the retry repaints everything");
     assert_eq!(retried.changed_rows, 2, "{retried}");
     let quads = retried.solid_quads + retried.glyph_quads;
     assert_eq!(quads as usize, scene.instances.len(), "{retried}");
@@ -3128,8 +3128,102 @@ fn withdrawn_scenes_hand_their_atlas_entries_to_the_next_scene() {
     );
     collect_batch_scenes(app.world_mut(), &mut pending);
     let scene = &pending.scenes[&output];
-    assert!(scene.clear && !scene.instances.is_empty());
+    assert!(scene.clear.is_some() && !scene.instances.is_empty());
     assert_eq!(scene.atlas_uploads.len(), carried);
+}
+
+/// A full scene with one instance whose atlas uploads are tagged by their x
+/// origins.
+fn tagged_scene(uploads: &[u32], fresh: bool) -> BatchScene {
+    BatchScene {
+        submission: Some((Arc::new(AtomicU64::new(0)), 1)),
+        destination: AssetId::default(),
+        atlas: AssetId::default(),
+        atlas_size: 64,
+        atlas_uploads: uploads
+            .iter()
+            .map(|&x| AtlasUpload {
+                origin: UVec2::new(x, 0),
+                size: UVec2::ONE,
+                pixels: vec![0; 4],
+            })
+            .collect(),
+        atlas_fresh: fresh,
+        destination_size: UVec2::ONE,
+        instances: vec![QuadInstance::raw([0.0; 4], [0.0; 4], [1.0; 4], 0.0)],
+        batches: Vec::new(),
+        clear: Some(Color::BLACK),
+    }
+}
+
+fn upload_tags(scene: &BatchScene) -> (Vec<u32>, bool) {
+    let tags = scene.atlas_uploads.iter().map(|u| u.origin.x).collect();
+    (tags, scene.atlas_fresh)
+}
+
+/// A newer scene replaces an undrawn older one in the main world's queue
+/// and among extracted scenes alike: the older uploads come first, unless the
+/// newer scene restarted the atlas, which drops entries predating it.
+#[test]
+fn superseding_scenes_carry_older_uploads_chronologically() {
+    let target = AssetId::<Image>::default();
+    let cases = [
+        // Complete older, incremental newer: still complete.
+        ((vec![1, 2], true), (vec![3], false), (vec![1, 2, 3], true)),
+        ((vec![1], false), (vec![2], false), (vec![1, 2], false)),
+        // Newer after a restart.
+        ((vec![1, 2], true), (vec![5], true), (vec![5], true)),
+        ((vec![1], false), (vec![], true), (vec![], true)),
+    ];
+    for ((old, old_fresh), (new, new_fresh), expected) in cases {
+        let mut queue = SceneQueue::default();
+        supersede(&mut queue.scenes, tagged_scene(&old, old_fresh));
+        supersede(&mut queue.scenes, tagged_scene(&new, new_fresh));
+        assert_eq!(upload_tags(&queue.scenes[&target]), expected);
+
+        let mut world = World::new();
+        world.init_resource::<SceneQueue>();
+        let mut pending = PendingBatchScenes::default();
+        for (uploads, fresh) in [(&old, old_fresh), (&new, new_fresh)] {
+            let scene = tagged_scene(uploads, fresh);
+            supersede(&mut world.resource_mut::<SceneQueue>().scenes, scene);
+            collect_batch_scenes(&mut world, &mut pending);
+        }
+        assert_eq!(upload_tags(&pending.scenes[&target]), expected);
+    }
+}
+
+/// A withdrawn extracted scene keeps its uploads without clearing or
+/// acknowledging; a replacement in the same extraction carries them, unless
+/// it restarted the atlas.
+#[test]
+fn withdrawn_then_replaced_scenes_keep_chronological_uploads() {
+    let target = AssetId::<Image>::default();
+    for (newer, expected) in [
+        (None, (vec![1], true)),
+        (Some((vec![2], false)), (vec![1, 2], true)),
+        (Some((vec![3], true)), (vec![3], true)),
+    ] {
+        let mut world = World::new();
+        world.init_resource::<SceneQueue>();
+        let mut pending = PendingBatchScenes::default();
+        let mut queue = world.resource_mut::<SceneQueue>();
+        supersede(&mut queue.scenes, tagged_scene(&[1], true));
+        collect_batch_scenes(&mut world, &mut pending);
+        let mut queue = world.resource_mut::<SceneQueue>();
+        queue.withdrawn.insert(target);
+        if let Some((uploads, fresh)) = &newer {
+            supersede(&mut queue.scenes, tagged_scene(uploads, *fresh));
+        }
+        collect_batch_scenes(&mut world, &mut pending);
+        let scene = &pending.scenes[&target];
+        assert_eq!(upload_tags(scene), expected);
+        // Only a replacement draws, clears and is acknowledged.
+        let replaced = newer.is_some();
+        assert_eq!(scene.clear.is_some(), replaced);
+        assert_eq!(scene.submission.is_some(), replaced);
+        assert_eq!(scene.instances.is_empty(), !replaced);
+    }
 }
 
 /// Readiness is recorded by the sync, so `Changed<TerminalTexture>` fires

@@ -648,8 +648,9 @@ struct BatchScene {
     destination_size: UVec2,
     instances: Vec<QuadInstance>,
     batches: Vec<DrawBatch>,
-    clear: bool,
-    clear_color: Color,
+    /// The color a full scene first clears its target to; a partial or
+    /// withdrawn one loads it.
+    clear: Option<Color>,
 }
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -695,16 +696,16 @@ struct SceneQueue {
     device: Arc<AtomicU64>,
 }
 
-impl SceneQueue {
-    /// Queues `scene`, which carries the atlas entries of the one it
-    /// supersedes.
-    fn submit(&mut self, mut scene: BatchScene) {
-        if let Some(superseded) = self.scenes.remove(&scene.destination) {
-            superseded.carry_into(&mut scene.atlas_uploads, &mut scene.atlas_fresh);
-        }
-        self.scenes.insert(scene.destination, scene);
+/// Puts `scene` in place of its destination's undrawn scene, whose atlas
+/// entries it carries.
+fn supersede(scenes: &mut HashMap<AssetId<Image>, BatchScene>, mut scene: BatchScene) {
+    if let Some(older) = scenes.remove(&scene.destination) {
+        older.carry_into(&mut scene.atlas_uploads, &mut scene.atlas_fresh);
     }
+    scenes.insert(scene.destination, scene);
+}
 
+impl SceneQueue {
     /// Drops `output`'s queued scene, handing the atlas entries it carried
     /// back to `atlas` for the next scene, and has the render world withdraw
     /// any scene of it that has not drawn.
@@ -780,7 +781,7 @@ impl BatchScene {
     fn withdraw(&mut self) {
         self.instances.clear();
         self.batches.clear();
-        self.clear = false;
+        self.clear = None;
         self.submission = None;
     }
 }
@@ -1283,7 +1284,7 @@ fn sync_terminal(
     )?;
     stats.draw_batches = u32::try_from(scene.batches.len()).unwrap_or(u32::MAX);
     scene.submission = Some(submissions.next());
-    queue.submit(scene);
+    supersede(&mut queue.scenes, scene);
     retained.drawn = Some(now);
     retained.blink = blink;
     Ok(Some(geometry))

@@ -1,7 +1,7 @@
 //! Extraction, resource lifetimes, pipelines and drawing.
 use super::{
     BatchScene, Blend, GLYPH_FORMAT, PendingBatchScenes, QuadInstance, SceneQueue, TARGET_FORMAT,
-    shaping::AtlasUpload,
+    shaping::AtlasUpload, supersede,
 };
 use bevy::{
     asset::uuid_handle,
@@ -71,14 +71,10 @@ pub(super) fn collect_batch_scenes(main_world: &mut World, pending: &mut Pending
             scene.withdraw();
         }
     }
-    for (destination, mut scene) in queue.scenes.drain() {
-        // An unacknowledged submission is replaced by a full scene in the
-        // main world, so superseding it cannot lose intermediate rows;
-        // its atlas entries are carried over.
-        if let Some(superseded) = pending.scenes.remove(&destination) {
-            superseded.carry_into(&mut scene.atlas_uploads, &mut scene.atlas_fresh);
-        }
-        pending.scenes.insert(destination, scene);
+    // An unacknowledged submission is replaced by a full scene in the main
+    // world, so superseding it cannot lose intermediate rows.
+    for (_, scene) in queue.scenes.drain() {
+        supersede(&mut pending.scenes, scene);
     }
 }
 
@@ -269,11 +265,13 @@ fn upload_atlas(
     }
 }
 
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Debug, PartialEq)]
 struct UploadSlice {
     scene: usize,
     instances: std::ops::Range<usize>,
     offset: usize,
+    /// The scene's clear color, on its first slice only.
+    clear: Option<Color>,
 }
 
 #[derive(Default)]
@@ -283,15 +281,18 @@ struct UploadChunk {
 }
 
 /// Preserve scene and instance order while bounding each upload, given each
-/// scene's instance count and whether it clears. A clearing scene gets a pass
+/// scene's instance count and clear color. A clearing scene gets a pass
 /// even without instances; one that neither draws nor clears (a withdrawn
 /// one) gets none.
-fn plan_uploads(scenes: impl IntoIterator<Item = (usize, bool)>, limit: usize) -> Vec<UploadChunk> {
+fn plan_uploads(
+    scenes: impl IntoIterator<Item = (usize, Option<Color>)>,
+    limit: usize,
+) -> Vec<UploadChunk> {
     let limit = limit.max(1);
     let mut chunks = Vec::new();
     let mut chunk = UploadChunk::default();
     for (scene, (count, clear)) in scenes.into_iter().enumerate() {
-        if count == 0 && !clear {
+        if count == 0 && clear.is_none() {
             continue;
         }
         let mut start = 0;
@@ -304,6 +305,7 @@ fn plan_uploads(scenes: impl IntoIterator<Item = (usize, bool)>, limit: usize) -
                 scene,
                 instances: start..start + len,
                 offset: chunk.instances,
+                clear: clear.filter(|_| start == 0),
             });
             chunk.instances += len;
             start += len;
@@ -467,11 +469,9 @@ pub(super) fn render_batch_scenes(
             else {
                 continue;
             };
-            let load = if scene.clear && slice.instances.start == 0 {
-                LoadOp::Clear(scene.clear_color.to_linear().into())
-            } else {
-                LoadOp::Load
-            };
+            let load = slice.clear.map_or(LoadOp::Load, |color| {
+                LoadOp::Clear(color.to_linear().into())
+            });
             let mut pass = encoder.begin_render_pass(&RenderPassDescriptor {
                 label: Some("bevy_terminal terminal batch"),
                 color_attachments: &[Some(RenderPassColorAttachment {
@@ -543,19 +543,34 @@ mod upload_tests {
 
     #[test]
     fn bounded_uploads_preserve_every_instance_and_clearing_scene() {
-        // The last scene was withdrawn: it neither draws nor clears.
-        let scenes = [(3, true), (0, true), (4, false), (1, false), (0, false)];
+        // The second scene is full but empty: it still clears. The last was
+        // withdrawn: it neither draws nor clears.
+        let (red, blue) = (Color::srgb(1.0, 0.0, 0.0), Color::srgb(0.0, 0.0, 1.0));
+        let scenes = [
+            (3, Some(red)),
+            (0, Some(blue)),
+            (4, None),
+            (1, None),
+            (0, None),
+        ];
         let counts = scenes.map(|(count, _)| count);
         for limit in [1, 2, 3, 8, 16] {
             let chunks = plan_uploads(scenes, limit);
             let mut visited = Vec::new();
+            let mut starts = [0; 5];
             let mut clears = [0; 5];
             let mut completions = [0; 5];
             for chunk in chunks {
                 assert!(chunk.instances <= limit);
                 for slice in chunk.slices {
                     assert!(slice.offset + slice.instances.len() <= chunk.instances);
-                    clears[slice.scene] += usize::from(slice.instances.start == 0);
+                    starts[slice.scene] += usize::from(slice.instances.start == 0);
+                    // A scene split over chunks clears only before its first.
+                    if let Some(color) = slice.clear {
+                        assert_eq!(slice.instances.start, 0);
+                        assert_eq!(Some(color), scenes[slice.scene].1);
+                        clears[slice.scene] += 1;
+                    }
                     completions[slice.scene] +=
                         usize::from(slice.instances.end == counts[slice.scene]);
                     visited.extend(slice.instances.map(|index| (slice.scene, index)));
@@ -574,7 +589,8 @@ mod upload_tests {
                     (3, 0)
                 ]
             );
-            assert_eq!(clears, [1, 1, 1, 1, 0]);
+            assert_eq!(starts, [1, 1, 1, 1, 0]);
+            assert_eq!(clears, [1, 1, 0, 0, 0]);
             assert_eq!(completions, [1, 1, 1, 1, 0]);
         }
     }
@@ -606,7 +622,11 @@ mod upload_tests {
         assert_eq!(buffer_capacity(96, 100), 100);
         assert_eq!(buffer_capacity(48, 100), 64);
         assert_eq!(buffer_capacity(u64::MAX - 1, u64::MAX), u64::MAX - 1);
-        assert_eq!(plan_uploads([(3, true), (0, true), (4, false)], 8).len(), 1);
-        assert!(plan_uploads([(0, false)], 8).is_empty());
+        let clear = Some(Color::BLACK);
+        assert_eq!(
+            plan_uploads([(3, clear), (0, clear), (4, None)], 8).len(),
+            1
+        );
+        assert!(plan_uploads([(0, None)], 8).is_empty());
     }
 }

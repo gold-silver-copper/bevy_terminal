@@ -525,8 +525,7 @@ pub(super) fn build_scene(
         destination_size: size.as_uvec2(),
         instances,
         batches,
-        clear: full,
-        clear_color: config.theme.background,
+        clear: full.then_some(config.theme.background),
     }
 }
 

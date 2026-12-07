@@ -71,10 +71,8 @@ impl Canvas {
     /// Draws `scene` over the canvas.
     pub(super) fn apply(&mut self, scene: &BatchScene, atlas: &Atlas, images: &Assets<Image>) {
         assert_eq!(scene.destination_size, self.size, "scene for another size");
-        if scene.clear {
-            let clear = encode(Vec4::from_array(
-                scene.clear_color.to_linear().to_f32_array(),
-            ));
+        if let Some(color) = scene.clear {
+            let clear = encode(Vec4::from_array(color.to_linear().to_f32_array()));
             self.pixels.fill(clear);
         }
         for batch in &scene.batches {
@@ -264,11 +262,14 @@ impl Replay {
             return;
         };
         if scene.destination_size != self.canvas.size {
-            assert!(scene.clear, "a resized texture starts with a full scene");
+            assert!(
+                scene.clear.is_some(),
+                "a resized texture starts with a full scene"
+            );
             self.canvas = Canvas::new(scene.destination_size);
         }
         self.scenes += 1;
-        self.partial_scenes += usize::from(!scene.clear);
+        self.partial_scenes += usize::from(scene.clear.is_none());
         let images = self.app.world().resource::<Assets<Image>>();
         self.atlas.upload(&scene);
         self.canvas.apply(&scene, &self.atlas, images);
