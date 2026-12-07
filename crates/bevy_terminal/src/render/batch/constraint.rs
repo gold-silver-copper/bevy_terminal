@@ -179,9 +179,12 @@ impl Constraint {
         metrics: Metrics,
         constraint_width: u8,
     ) -> GlyphSize {
-        if self.size == Size::None
-            && self.align_horizontal == Align::None
-            && self.align_vertical == Align::None
+        // A glyph without extent has nothing to scale.
+        let degenerate = !(glyph.width > 0.0 && glyph.height > 0.0);
+        if degenerate
+            || self.size == Size::None
+                && self.align_horizontal == Align::None
+                && self.align_vertical == Align::None
         {
             return glyph;
         }
@@ -378,6 +381,25 @@ mod tests {
         };
         for width in [1, 2] {
             assert_close(x, Constraint::NONE.constrain(x, metrics(), width));
+        }
+    }
+
+    #[test]
+    fn glyphs_without_extent_are_untouched() {
+        let stretch = Constraint::nerd_font(0xe0c0).unwrap();
+        for constraint in [Constraint::SYMBOL, Constraint::EMOJI, stretch] {
+            for (width, height) in [(0.0, 10.0), (10.0, 0.0), (f64::NAN, 10.0)] {
+                let glyph = GlyphSize {
+                    width,
+                    height,
+                    x: 1.0,
+                    y: 2.0,
+                };
+                let constrained = constraint.constrain(glyph, metrics(), 1);
+                assert_eq!((constrained.x, constrained.y), (1.0, 2.0));
+                assert!(constrained.width.is_nan() || constrained.width == width);
+                assert_eq!(constrained.height.to_bits(), height.to_bits());
+            }
         }
     }
 

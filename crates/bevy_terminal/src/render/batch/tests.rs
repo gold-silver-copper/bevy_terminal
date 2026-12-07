@@ -311,6 +311,99 @@ fn refined_metrics_take_the_baseline_of_the_final_cell_height() {
 }
 
 #[test]
+fn stretched_runs_keep_their_box_when_drawn_from_bevys_atlas() {
+    use bevy::ecs::system::SystemState;
+    let mut app = text_app();
+    let font = app
+        .world_mut()
+        .resource_mut::<Assets<Font>>()
+        .add(Font::from_bytes(
+            include_bytes!("../../../assets/fonts/fidelity/FidelityNerdSymbols.ttf").to_vec(),
+        ));
+    for _ in 0..3 {
+        app.update();
+    }
+    let mut resources = SystemState::<TextResources>::new(app.world_mut());
+    let mut text = resources.get_mut(app.world_mut()).unwrap();
+    let geometry = |glyphs: &[CachedGlyph]| -> Vec<(Vec2, Vec2)> {
+        glyphs
+            .iter()
+            .map(|glyph| (glyph.offset, glyph.size))
+            .collect()
+    };
+    // Two stretched flames, one bitmap each, over one cell.
+    let mut shape = |cell: Vec2, atlas: &mut UnifiedGlyphAtlas| {
+        let config = TerminalRenderConfig {
+            font: super::super::FontFaces::regular(font.clone()),
+            sizing: TerminalSizing::Fixed {
+                cell_size: cell,
+                font_size: 20.0,
+            },
+            ..default()
+        };
+        let mut cx = text.context();
+        let requested = physical_config(resolve_metrics(&config, None), 1.0);
+        let raster = refine_metrics(&config, None, requested, &mut cx);
+        let (mut shapes, mut stats) = (ShapeCaches::default(), TerminalStats::default());
+        let mut context = ShapeContext {
+            layout: RunLayout {
+                config: &config,
+                raster,
+                viewport: Vec2::splat(8192.0),
+            },
+            cx: &mut cx,
+            shapes: &mut shapes,
+            atlas,
+            stats: &mut stats,
+        };
+        let run = Run {
+            text: "\u{e0c0}\u{e0c0}",
+            face: Face::Regular,
+            columns: 1,
+        };
+        let glyphs = cached_shape(&mut context, run).into_owned();
+        let hit = geometry(&cached_shape(&mut context, run));
+        assert_eq!(hit, geometry(&glyphs), "a shape cache hit keeps the box");
+        assert!(context.cx.failure.is_none() && glyphs.len() == 2);
+        glyphs
+    };
+    // Without room in the atlas the flames are drawn from Bevy's atlas in
+    // the boxes the atlas would have drawn them in.
+    let cell = Vec2::new(30.0, 40.0);
+    let mut atlas = UnifiedGlyphAtlas::default();
+    let stored = shape(cell, &mut atlas);
+    assert!(stored.iter().all(|glyph| glyph.texture == atlas.id));
+    let mut full = UnifiedGlyphAtlas {
+        cursor: UVec2::splat(GLYPH_ATLAS_SIZE / 4 - 2),
+        ..default()
+    };
+    let unstored = shape(cell, &mut full);
+    assert!(full.overflowed && full.glyphs.is_empty());
+    assert!(unstored.iter().all(|glyph| glyph.texture != full.id));
+    assert_eq!(geometry(&unstored), geometry(&stored));
+    for (unstored, stored) in unstored.iter().zip(&stored) {
+        let (a, b) = (unstored.ink, stored.ink);
+        assert!((a.left - b.left).abs() <= 2.0 && (a.right - b.right).abs() <= 2.0);
+        assert!(a.right > a.left + 4.0, "the ink is in drawn pixels: {a:?}");
+    }
+    // A box wider than the largest atlas fills its cell, and does not ask
+    // for a larger atlas.
+    let wide = Vec2::new(4200.0, 40.0);
+    let mut atlas = UnifiedGlyphAtlas::default();
+    let glyphs = shape(wide, &mut atlas);
+    assert!(!atlas.overflowed && atlas.glyphs.is_empty());
+    let left = glyphs.iter().map(|glyph| glyph.offset.x).reduce(f32::min);
+    let right = (glyphs.iter())
+        .map(|glyph| glyph.offset.x + glyph.size.x)
+        .reduce(f32::max);
+    assert_eq!((left, right), (Some(0.0), Some(wide.x)));
+    for glyph in &glyphs {
+        assert_eq!(glyph.size.y, wide.y);
+        assert!(glyph.ink.right > glyph.size.x / 2.0, "{:?}", glyph.ink);
+    }
+}
+
+#[test]
 fn failed_advance_discards_previous_measurement_and_pending_content() {
     use bevy::ecs::system::SystemState;
     let mut app = text_app();

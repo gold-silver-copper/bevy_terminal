@@ -216,7 +216,7 @@ fn run_ink(run: &ShapedRun, images: &Assets<Image>) -> Option<Rect> {
         };
         let rect = glyph.atlas_info.rect;
         let size = rect.size().as_uvec2();
-        let origin = (glyph.position - rect.size() * 0.5).map(super::metrics::snap);
+        let origin = glyph_rect(glyph).min;
         for y in 0..size.y {
             for x in 0..size.x {
                 let offset =
@@ -730,31 +730,47 @@ impl ShapeCaches {
     }
 }
 
+/// What a constrained run's box is measured from.
+#[derive(Clone, Copy)]
+enum Measure {
+    /// Whole bitmaps, transparent margins included, as Ghostty measures
+    /// bitmap emoji.
+    Bitmaps,
+    /// Nontransparent ink, as outline glyphs are measured.
+    Ink,
+}
+
 /// The constraint Ghostty applies to a run: emoji-presentation (colour)
 /// glyphs cover their cells, codepoints with Nerd Fonts attributes use them,
 /// other symbols fit, and ordinary text is unconstrained.
-fn constraint_for(text: &str, run: &ShapedRun) -> Option<Constraint> {
+fn constraint_for(text: &str, run: &ShapedRun) -> Option<(Constraint, Measure)> {
     if run
         .glyphs
         .iter()
         .any(|glyph| !glyph.atlas_info.is_alpha_mask)
     {
-        return Some(Constraint::EMOJI);
+        return Some((Constraint::EMOJI, Measure::Bitmaps));
     }
     let codepoint = u32::from(text.chars().next()?);
-    Constraint::nerd_font(codepoint).or_else(|| is_symbol(text).then_some(Constraint::SYMBOL))
+    let constraint = Constraint::nerd_font(codepoint);
+    let constraint = constraint.or_else(|| is_symbol(text).then_some(Constraint::SYMBOL));
+    constraint.map(|constraint| (constraint, Measure::Ink))
 }
 
-/// Union of a run's glyph bitmaps in run pixels: the box of a bitmap glyph,
-/// transparent margins included, as Ghostty measures bitmap emoji.
+/// Where a glyph's bitmap lands in its run's pixels. Atlas texels must land
+/// on physical pixel boundaries: Bevy's layout positions can retain
+/// fractional shaping offsets though the bitmap is an integer-sized raster.
+fn glyph_rect(glyph: &bevy::text::PositionedGlyph) -> Rect {
+    let size = glyph.atlas_info.rect.size();
+    let origin = (glyph.position - size * 0.5).map(super::metrics::snap);
+    Rect::from_corners(origin, origin + size)
+}
+
+/// Union of a run's nonempty glyph bitmaps in run pixels.
 fn run_bitmaps(run: &ShapedRun) -> Option<Rect> {
-    run.glyphs
-        .iter()
-        .map(|glyph| {
-            let size = glyph.atlas_info.rect.size();
-            let origin = (glyph.position - size * 0.5).map(super::metrics::snap);
-            Rect::from_corners(origin, origin + size)
-        })
+    let bitmaps = run.glyphs.iter().map(glyph_rect);
+    bitmaps
+        .filter(|rect| !rect.is_empty())
         .reduce(|a, b| a.union(b))
 }
 
@@ -793,7 +809,7 @@ fn fit_run(
     cx: &mut TextContext<'_>,
     run: ShapedRun,
     translate: Vec2,
-    constraint: Constraint,
+    (constraint, measure): (Constraint, Measure),
 ) -> Result<Fitted, Option<ShapedRun>> {
     let Run {
         text,
@@ -801,13 +817,9 @@ fn fit_run(
         columns,
     } = target_run;
     let raster = layout.raster;
-    let color = constraint == Constraint::EMOJI;
-    let measure = |run: &ShapedRun, images: &Assets<Image>| {
-        if color {
-            run_bitmaps(run)
-        } else {
-            run_ink(run, images)
-        }
+    let measure = |run: &ShapedRun, images: &Assets<Image>| match measure {
+        Measure::Bitmaps => run_bitmaps(run),
+        Measure::Ink => run_ink(run, images),
     };
     let Some(measured) = measure(&run, cx.images) else {
         return Err(Some(run));
@@ -878,22 +890,24 @@ fn fit_run(
     });
     let drawn = measured.size() * stretch.map_or(Vec2::ONE, |stretch| stretch.factors);
     // Align the drawn box to the target box along each axis.
-    let left = match constraint.align_horizontal {
-        Align::Start => target.x as f32,
-        Align::End => (target.x + target.width) as f32 - drawn.x,
-        _ => (target.x + target.width / 2.0) as f32 - drawn.x / 2.0,
-    };
-    let bottom = match constraint.align_vertical {
-        Align::Start => target.y as f32,
-        Align::End => (target.y + target.height) as f32 - drawn.y,
-        _ => (target.y + target.height / 2.0) as f32 - drawn.y / 2.0,
-    };
+    let left = align(constraint.align_horizontal, target.x, target.width, drawn.x);
+    let bottom = align(constraint.align_vertical, target.y, target.height, drawn.y);
     let top = raster.cell_size.y - bottom - drawn.y;
     Ok(Fitted {
         run,
         translate: (Vec2::new(left, top) - offset - measured.min).map(super::metrics::snap),
         stretch,
     })
+}
+
+/// Where a `drawn` length starts when aligned to the target `length` from
+/// `start` (the constraint has already placed the target).
+fn align(align: Align, start: f64, length: f64, drawn: f32) -> f32 {
+    match align {
+        Align::Start => start as f32,
+        Align::End => (start + length) as f32 - drawn,
+        Align::None | Align::Center | Align::Center1 => (start + length / 2.0) as f32 - drawn / 2.0,
+    }
 }
 
 /// The cached run for `text` drawn in `style` over `columns` cells, shaping
@@ -991,61 +1005,59 @@ pub(super) fn cached_shape<'s>(
                 });
             return Cow::Borrowed(&[]);
         };
-        let rect = glyph.atlas_info.rect;
-        let size = rect.size();
+        let bitmap = glyph_rect(&glyph);
+        let atlas_rect = glyph.atlas_info.rect;
+        // The part of Bevy's atlas drawn, the box it is drawn in, and how
+        // much wider that box is.
+        let (rect, offset, size, widen) = match stretch {
+            None => (atlas_rect, bitmap.min + translate, bitmap.size(), 1.0),
+            Some(Stretch { factors, measured }) => {
+                // Resample the part of the bitmap inside the measured box so
+                // its ink maps exactly onto the target box.
+                let crop = bitmap.intersect(measured);
+                if crop.is_empty() {
+                    continue;
+                }
+                let min = ((crop.min - measured.min) * factors).round();
+                let max = ((crop.max - measured.min) * factors).round();
+                let shift = atlas_rect.min - bitmap.min;
+                let source = Rect::from_corners(crop.min + shift, crop.max + shift);
+                let size = (max - min).max(Vec2::ONE);
+                (
+                    source,
+                    measured.min + translate + min,
+                    size,
+                    size.x / crop.width(),
+                )
+            }
+        };
         let source = SourceGlyph {
             texture: glyph.atlas_info.texture,
             x: rect.min.x as u32,
             y: rect.min.y as u32,
-            width: size.x as u32,
-            height: size.y as u32,
+            width: rect.width() as u32,
+            height: rect.height() as u32,
         };
-        // Atlas texels must land on physical pixel boundaries. Bevy's layout positions
-        // can retain fractional shaping offsets even though the glyph bitmap is an
-        // integer-sized raster image.
-        let position = (glyph.position - size * 0.5).map(super::metrics::snap);
-        let alpha_mask = glyph.atlas_info.is_alpha_mask;
-        if let Some(Stretch { factors, measured }) = stretch {
-            // Resample the part of the bitmap inside the measured box so
-            // its ink maps exactly onto the target box.
-            let crop = Rect::from_corners(position, position + size).intersect(measured);
-            if crop.is_empty() {
-                continue;
-            }
-            let min = ((crop.min - measured.min) * factors).round();
-            let max = ((crop.max - measured.min) * factors).round();
-            let scaled = (max - min).max(Vec2::ONE).as_uvec2();
-            let cropped = SourceGlyph {
-                x: source.x + (crop.min.x - position.x) as u32,
-                y: source.y + (crop.min.y - position.y) as u32,
-                width: crop.width() as u32,
-                height: crop.height() as u32,
-                ..source
-            };
-            if let Some((uv, ink)) = glyph_atlas.cache_scaled(cropped, scaled, cx.images) {
-                cached.push(CachedGlyph {
-                    texture: glyph_atlas.id,
-                    offset: measured.min + translate + min,
-                    size: scaled.as_vec2(),
-                    uv,
-                    alpha_mask,
-                    ink,
-                });
-                continue;
-            }
-            // Without room in the atlas it is drawn as rasterized, until the
-            // atlas starts afresh.
-        }
-        let (texture, (uv, ink)) = match glyph_atlas.cache(source, cx.images) {
+        let entry = match stretch {
+            None => glyph_atlas.cache(source, cx.images),
+            Some(_) => glyph_atlas.cache_scaled(source, size.as_uvec2(), cx.images),
+        };
+        // Without room in the atlas it is drawn from Bevy's, in the same box,
+        // until the atlas starts afresh.
+        let (texture, (uv, ink)) = match entry {
             Some(entry) => (glyph_atlas.id, entry),
-            None => (source.texture, unatlased(image, rect)),
+            None => {
+                let (uv, ink) = unatlased(image, rect);
+                let (left, right) = (ink.left * widen, ink.right * widen);
+                (source.texture, (uv, InkSpan { left, right }))
+            }
         };
         cached.push(CachedGlyph {
             texture,
-            offset: position + translate,
+            offset,
             size,
             uv,
-            alpha_mask,
+            alpha_mask: glyph.atlas_info.is_alpha_mask,
             ink,
         });
     }
@@ -1212,11 +1224,63 @@ mod tests {
                     fonts: Box::new(config.font.clone()),
                 });
             }
-            fit_run(target, layout, cx, run, Vec2::ZERO, Constraint::SYMBOL)
+            fit_run(
+                target,
+                layout,
+                cx,
+                run,
+                Vec2::ZERO,
+                (Constraint::SYMBOL, Measure::Ink),
+            )
         };
         // The double-width arrow is shaped again to fit its one cell.
         assert!(fit(&mut cx, false).is_ok());
         assert!(matches!(fit(&mut cx, true), Err(None)));
+    }
+
+    #[test]
+    fn drawn_boxes_align_to_either_end_or_the_middle_of_their_target() {
+        assert_eq!(align(Align::Start, 2.0, 10.0, 4.0), 2.0);
+        assert_eq!(align(Align::End, 2.0, 10.0, 4.0), 8.0);
+        for centered in [Align::None, Align::Center, Align::Center1] {
+            assert_eq!(align(centered, 2.0, 10.0, 4.0), 5.0);
+        }
+    }
+
+    #[test]
+    fn empty_bitmaps_are_not_measured() {
+        let glyph = |min: Vec2, size: Vec2| bevy::text::PositionedGlyph {
+            position: min + size * 0.5,
+            atlas_info: bevy::text::GlyphAtlasInfo {
+                texture: AssetId::default(),
+                rect: Rect::from_corners(Vec2::ZERO, size),
+                offset: Vec2::ZERO,
+                is_alpha_mask: false,
+            },
+            section_index: 0,
+            line_index: 0,
+        };
+        let run = |glyphs| ShapedRun {
+            glyphs,
+            baseline: 0.0,
+            line_box: GlyphBox {
+                top: 0.0,
+                bottom: 1.0,
+            },
+            ascent: 1.0,
+            descent: 0.0,
+            advance: 1.0,
+            face: None,
+        };
+        // Empty bitmaps on either side would otherwise stretch the box.
+        let empty = [
+            glyph(Vec2::splat(-50.0), Vec2::new(0.0, 10.0)),
+            glyph(Vec2::splat(100.0), Vec2::new(6.0, 0.0)),
+        ];
+        let valid = glyph(Vec2::new(2.0, 3.0), Vec2::new(4.0, 5.0));
+        let mixed = run(vec![empty[0].clone(), valid, empty[1].clone()]);
+        assert_eq!(run_bitmaps(&mixed), Some(Rect::new(2.0, 3.0, 6.0, 8.0)));
+        assert_eq!(run_bitmaps(&run(empty.to_vec())), None);
     }
 
     #[test]
