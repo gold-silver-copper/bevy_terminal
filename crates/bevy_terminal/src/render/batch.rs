@@ -48,7 +48,7 @@ use bevy::{
 use super::{
     CellGeometry, Face, Palette, ResolvedStyle, TerminalFailure, TerminalGeometry,
     TerminalRenderConfig, TerminalSource, TerminalStats, TerminalStatus, TerminalTexture,
-    cell_span, cursor_should_be_visible, text_font,
+    cursor_should_be_visible, text_font,
 };
 use crate::{
     grid::TerminalGrid,

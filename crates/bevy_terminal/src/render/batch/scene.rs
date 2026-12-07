@@ -8,7 +8,7 @@ use super::shaping::{
 use super::sprite::{self, sprite_codepoint};
 use super::{
     BatchScene, Blend, BlinkPhases, DrawBatch, Palette, QuadInstance, RasterMetrics, ResolvedStyle,
-    TerminalRenderConfig, TerminalStats, TextContext, cell_span, cursor_should_be_visible,
+    TerminalRenderConfig, TerminalStats, TextContext, cursor_should_be_visible,
     terminal_pixel_size,
 };
 use crate::grid::TerminalGrid;
@@ -681,7 +681,8 @@ impl RowPainter<'_, '_> {
                 column += 1;
                 continue;
             }
-            let width = cell_span(cells, column);
+            // The grid clips every wide anchor's span to its row.
+            let width = usize::from(cell.occupancy().columns());
             let symbol = cell.symbol();
             if style.any(StyleFlags::HIDDEN) || self.blink.hides(style) {
                 column += width;

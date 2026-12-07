@@ -9,7 +9,7 @@
 use super::probe::{isolate_fonts, load_faces};
 use super::*;
 use crate::render::{BlinkConfig, CursorConfig, RasterConfig, TerminalSizing};
-use crate::scene::{TerminalCell, TerminalColor, TerminalStyle};
+use crate::scene::{CellOccupancy, TerminalCell, TerminalColor, TerminalStyle};
 use bevy::ecs::system::SystemState;
 
 /// The shader's linear-corrected coverage (Ghostty's `alpha-blending =
@@ -669,6 +669,20 @@ fn wide_and_translucent_block_elements_cover_their_cells_once() {
         .collect();
     assert!(!covered.is_empty());
     assert!(covered.iter().all(|p| *p == covered[0]), "{covered:?}");
+    // A wide block cut by a shrink is drawn in the one column left of it.
+    replay
+        .grid()
+        .set_cell((3, 0), &TerminalCell::wide("█", 2).with_style(black));
+    replay.assert_matches_full("wide block at the edge");
+    replay.grid().resize((4, 1));
+    replay.assert_matches_full("wide block clipped by a shrink");
+    let clipped = replay.grid().cell((3, 0)).unwrap().occupancy();
+    assert_eq!(clipped, CellOccupancy::Single);
+    assert_eq!(replay.canvas.size.x, 4 * cell.x);
+    for x in 3 * cell.x..4 * cell.x {
+        let shown = replay.canvas.pixels[x as usize];
+        assert_eq!(shown, white, "clipped block at {x}");
+    }
 }
 
 #[test]
