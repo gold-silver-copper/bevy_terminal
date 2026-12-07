@@ -425,13 +425,10 @@ pub(super) fn build_scene(
             let Some((piece, uv)) = clipped else {
                 continue;
             };
-            // Runs are sorted and disjoint: coverage starts at the first one
-            // the piece reaches and stops past its right edge.
-            let runs = &paint.backgrounds;
-            let mut first = 0;
-            let whole = match glyph.ink {
-                PlacedInk::Solid => Some(QuadInstance::solid(piece, glyph.color, size)),
-                PlacedInk::Color => Some(QuadInstance::glyph(
+            let mut push = |quad| quads.push(glyph.texture, Blend::Alpha, quad);
+            match glyph.ink {
+                PlacedInk::Solid => push(QuadInstance::solid(piece, glyph.color, size)),
+                PlacedInk::Color => push(QuadInstance::glyph(
                     piece,
                     uv,
                     glyph.color,
@@ -439,46 +436,32 @@ pub(super) fn build_scene(
                     size,
                 )),
                 PlacedInk::Coverage => {
-                    first = runs.partition_point(|run| run.right <= piece.min.x);
-                    runs.get(first)
-                        .filter(|run| run.left <= piece.min.x && run.right >= piece.max.x)
-                        .map(|run| {
-                            let ink = Ink::Coverage {
-                                background: run.luminance,
+                    // Runs are sorted and disjoint: coverage starts at the
+                    // first one the piece reaches and stops past its right
+                    // edge. A piece inside one run is drawn as it is.
+                    let runs = &paint.backgrounds;
+                    let first = runs.partition_point(|run| run.right <= piece.min.x);
+                    for run in runs
+                        .iter()
+                        .skip(first)
+                        .take_while(|run| run.left < piece.max.x)
+                    {
+                        let ink = Ink::Coverage {
+                            background: run.luminance,
+                        };
+                        let part = if run.left <= piece.min.x && run.right >= piece.max.x {
+                            Some((piece, uv))
+                        } else {
+                            let run = Rect {
+                                min: Vec2::new(run.left, band.min.y),
+                                max: Vec2::new(run.right, band.max.y),
                             };
-                            QuadInstance::glyph(piece, uv, glyph.color, ink, size)
-                        })
-                }
-            };
-            if let Some(quad) = whole {
-                quads.push(glyph.texture, Blend::Alpha, quad);
-                continue;
-            }
-            for &BackgroundRun {
-                left,
-                right,
-                luminance: background,
-            } in runs.iter().skip(first)
-            {
-                if left >= piece.max.x {
-                    break;
-                }
-                let run = Rect {
-                    min: Vec2::new(left, band.min.y),
-                    max: Vec2::new(right, band.max.y),
-                };
-                if let Some((part, uv)) = clip_glyph_to_row(piece, uv, run) {
-                    quads.push(
-                        glyph.texture,
-                        Blend::Alpha,
-                        QuadInstance::glyph(
-                            part,
-                            uv,
-                            glyph.color,
-                            Ink::Coverage { background },
-                            size,
-                        ),
-                    );
+                            clip_glyph_to_row(piece, uv, run)
+                        };
+                        if let Some((part, uv)) = part {
+                            push(QuadInstance::glyph(part, uv, glyph.color, ink, size));
+                        }
+                    }
                 }
             }
         }

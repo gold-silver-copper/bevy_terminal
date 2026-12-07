@@ -2309,6 +2309,48 @@ fn wide_symbols_are_rescaled_to_their_cells_and_ordinary_text_overflows() {
     assert_eq!((stats.shape_misses, stats.changed_rows), (0, 1), "{stats}");
 }
 
+/// Coverage is blended against each background under it: a glyph overflowing
+/// into a differently coloured cell is drawn as one piece per background,
+/// side by side, together covering it once.
+#[test]
+fn coverage_is_split_where_its_background_changes() {
+    let mut app = text_app();
+    let regular = app
+        .world_mut()
+        .resource_mut::<Assets<Font>>()
+        .add(Font::from_bytes(
+            include_bytes!("../../../assets/fonts/fidelity/FidelityWideSymbols.ttf").to_vec(),
+        ));
+    let backgrounds = [(200, 30, 30), (20, 20, 120)];
+    let mut terminal = TerminalGrid::new((2, 1));
+    for (x, (symbol, (r, g, b))) in ["∑", " "].into_iter().zip(backgrounds).enumerate() {
+        let style = TerminalStyle::new().bg(crate::scene::TerminalColor::Rgb(r, g, b));
+        terminal.set_cell((x as u16, 0), &TerminalCell::new(symbol).with_style(style));
+    }
+    let config = TerminalRenderConfig {
+        font: super::super::FontFaces::regular(regular),
+        sizing: TerminalSizing::FitCellWidth(Vec2::new(11.0, 20.0)),
+        ..default()
+    };
+    let entity = app.world_mut().spawn((terminal, config)).id();
+    for _ in 0..6 {
+        app.update();
+    }
+    let scene = queued(app.world(), entity).unwrap();
+    let pieces: Vec<_> = (scene.instances.iter())
+        .filter(|quad| !quad.is_solid() && !quad.is_color())
+        .collect();
+    let luminance = |(r, g, b)| luminance(Color::srgb_u8(r, g, b));
+    let [left, right] = pieces[..] else {
+        panic!("one piece per background: {}", pieces.len());
+    };
+    assert_eq!(left.rect()[2], right.rect()[0], "the pieces abut");
+    assert!(left.rect()[0] < left.rect()[2] && right.rect()[0] < right.rect()[2]);
+    for (piece, background) in [left, right].into_iter().zip(backgrounds) {
+        assert!((piece.background() - luminance(background)).abs() < 1e-6);
+    }
+}
+
 /// A sprite without atlas room is blank, and cached so: the overflow it
 /// reports has the sync start the atlas afresh, which draws it again.
 #[test]
