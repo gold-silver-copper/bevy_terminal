@@ -12,8 +12,6 @@ use bevy::{
 const PROBE_GLYPHS: usize = 100;
 /// Font size in logical pixels used to shape the probe run.
 pub(crate) const PROBE_FONT_SIZE: f32 = 64.0;
-/// Font size used while [`TerminalSizing::FitCellWidth`] has not been measured yet.
-const UNMEASURED_FONT_SIZE: f32 = 16.0;
 
 /// Why the regular font's advance could not be measured.
 #[derive(Debug, PartialEq)]
@@ -73,48 +71,69 @@ pub(in crate::render) fn measure_advance(
     }
 }
 
-/// Logical metrics resolved from a configuration and a measured advance.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub(crate) struct LogicalMetrics {
-    /// Logical font size to rasterize with.
-    pub(crate) font_size: f32,
-    /// Logical cell size.
-    pub(crate) cell_size: Vec2,
-}
-
-/// Resolves the logical font and cell size for `config`.
+/// The raster that refinement starts from, decided once for `sizing` at
+/// `scale`: the logical cell snapped to whole physical pixels and, for the
+/// fitted sizings, the font whose advance fills that snapped width exactly,
+/// so a fractional scale cannot open seams between advances. `advance`
+/// supplies the regular font's advance at [`PROBE_FONT_SIZE`], and only the
+/// fitted sizings call it.
 ///
-/// `measured_advance` is the regular font's advance at [`PROBE_FONT_SIZE`]
-/// (`None` until it could be measured).
-pub(in crate::render) fn resolve_metrics(
-    config: &TerminalRenderConfig,
-    measured_advance: Option<f32>,
-) -> LogicalMetrics {
-    let advance_per_px = measured_advance.map(|advance| advance / PROBE_FONT_SIZE);
-    match config.sizing {
+/// Also returns how the cell height follows the font's line box: `None`
+/// keeps an explicit height; `Some(multiplier)` floors it at the scaled line
+/// box, and a multiplier of at least one lets it grow to enclose the text box.
+pub(super) fn initial_raster<E>(
+    sizing: TerminalSizing,
+    scale: f32,
+    advance: impl FnOnce() -> Result<f32, E>,
+) -> Result<(RasterMetrics, Option<f32>), E> {
+    let physical = |logical: Vec2| (logical * scale).round().max(Vec2::ONE);
+    let fit = |cell: Vec2, advance: f32| (cell, (cell.x * PROBE_FONT_SIZE / advance).max(1.0));
+    let ((cell_size, font_size), line_height) = match sizing {
         TerminalSizing::Fixed {
             cell_size,
             font_size,
-        } => LogicalMetrics {
-            font_size: font_size.max(1.0),
-            cell_size,
-        },
-        TerminalSizing::FitCellWidth(cell_size) => LogicalMetrics {
-            font_size: advance_per_px
-                .map_or(UNMEASURED_FONT_SIZE, |ratio| (cell_size.x / ratio).max(1.0)),
-            cell_size,
-        },
-        TerminalSizing::FromFont { font_size, .. } => {
-            let font_size = font_size.max(1.0);
-            let cell_size = advance_per_px.map_or(Vec2::ONE, |ratio| {
-                Vec2::new((ratio * font_size).max(1.0), 1.0)
-            });
-            LogicalMetrics {
-                font_size,
-                cell_size,
-            }
+        } => {
+            let font_size = (font_size.max(1.0) * scale).max(1.0);
+            ((physical(cell_size), font_size), None)
         }
-    }
+        TerminalSizing::FitCellWidth(cell_size) => {
+            (fit(physical(cell_size), advance()?), Some(1.0))
+        }
+        TerminalSizing::FromFont {
+            font_size,
+            line_height,
+        } => {
+            let advance = advance()?;
+            let width = (advance / PROBE_FONT_SIZE * font_size.max(1.0)).max(1.0);
+            let cell = physical(Vec2::new(width, 1.0));
+            (fit(cell, advance), Some(line_height))
+        }
+    };
+    let raster = RasterMetrics {
+        scale,
+        cell_size,
+        font_size,
+        baseline: 0.0,
+        glyph_offset: 0.0,
+        box_thickness: (scale.round() as u32).max(1),
+        face: FaceMetrics::new(
+            (f64::from(cell_size.x), f64::from(cell_size.y)),
+            f64::from(cell_size.x),
+            f64::from(cell_size.y),
+            0.0,
+            0.75 * f64::from(font_size),
+        ),
+        face_dx: 0.0,
+    };
+    Ok((raster, line_height))
+}
+
+/// [`initial_raster`] at scale one for a font whose probe advance is `advance`.
+#[cfg(test)]
+pub(super) fn initial(config: &TerminalRenderConfig, advance: f32) -> (RasterMetrics, Option<f32>) {
+    let measured = || Ok::<_, std::convert::Infallible>(advance);
+    let Ok(requested) = initial_raster(config.sizing, 1.0, measured);
+    requested
 }
 
 /// Vertical ink extents of a shaped probe run, in physical pixels measured
@@ -184,40 +203,6 @@ pub(super) struct RasterMetrics {
     pub(super) face_dx: f32,
 }
 
-pub(super) fn physical_config(logical: LogicalMetrics, raster_scale: f32) -> RasterMetrics {
-    let cell_size = (logical.cell_size * raster_scale).round().max(Vec2::ONE);
-    let font_size = (logical.font_size * raster_scale).max(1.0);
-    RasterMetrics {
-        scale: raster_scale,
-        cell_size,
-        font_size,
-        baseline: 0.0,
-        glyph_offset: 0.0,
-        box_thickness: (raster_scale.round() as u32).max(1),
-        face: FaceMetrics::new(
-            (f64::from(cell_size.x), f64::from(cell_size.y)),
-            f64::from(cell_size.x),
-            f64::from(cell_size.y),
-            0.0,
-            0.75 * f64::from(font_size),
-        ),
-        face_dx: 0.0,
-    }
-}
-
-pub(super) fn font_size_for_cell(
-    config: &TerminalRenderConfig,
-    measured_advance: Option<f32>,
-    raster: RasterMetrics,
-) -> f32 {
-    let fit_width = config.sizing.needs_advance();
-    measured_advance
-        .filter(|advance| fit_width && *advance > 0.0)
-        .map_or(raster.font_size, |advance| {
-            (raster.cell_size.x * PROBE_FONT_SIZE / advance).max(1.0)
-        })
-}
-
 /// Vertical metrics of the regular face in physical pixels.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(super) struct FaceLineMetrics {
@@ -265,30 +250,24 @@ impl FaceLineMetrics {
 /// Upper bound on cell-height refinement rounds.
 pub(super) const FIT_ROUNDS: usize = 3;
 
-/// Refines the physical metrics after the logical fit: sizes the font from the
-/// rounded physical cell width (so a fractional raster scale cannot open seams
-/// between advances), encloses the configured faces' typographic metrics in
-/// whole pixels to center text vertically, and derives Ghostty's face box and
-/// box-drawing thickness.
+/// Refines the [`initial_raster`] with what probes of the configured faces
+/// measure: grows the cell as `line_height` (the height policy it returned)
+/// allows, encloses the faces' typographic metrics in whole pixels to center
+/// text vertically, and derives Ghostty's face box and box-drawing thickness.
 pub(super) fn refine_metrics(
     config: &TerminalRenderConfig,
-    measured_advance: Option<f32>,
+    line_height: Option<f32>,
     mut raster: RasterMetrics,
     cx: &mut TextContext<'_>,
 ) -> RasterMetrics {
-    raster.font_size = font_size_for_cell(config, measured_advance, raster);
     let requested_height = raster.cell_size.y;
     // An explicit font size in an explicit cell is honored exactly; a font
     // derived from the cell width or a font-driven cell gets a cell at least
-    // as tall as the font's line box.
-    let font_driven = matches!(config.sizing, super::super::TerminalSizing::FromFont { .. });
-    let line_height = config.sizing.line_height();
-    // The font's own line box (ascent + descent + leading), scaled by the
-    // configured line height, is the floor for a font-driven cell, the way
-    // terminal emulators size rows. A multiplier below one asks for a tighter
-    // row, so the text box does not grow it back.
-    let may_grow = matches!(config.sizing, super::super::TerminalSizing::FitCellWidth(_))
-        || (font_driven && line_height >= 1.0);
+    // as tall as the font's line box (ascent + descent + leading), scaled by
+    // the configured line height, the way terminal emulators size rows. A
+    // multiplier below one asks for a tighter row, so the text box does not
+    // grow it back.
+    let may_grow = line_height.is_some_and(|line_height| line_height >= 1.0);
     let base = RunLayout {
         config,
         raster,
@@ -299,9 +278,7 @@ pub(super) fn refine_metrics(
     };
     let mut regular_run = probe(Face::Regular, raster, cx);
     let face_line = regular_run.as_ref().and_then(|run| run.face);
-    if (may_grow || font_driven)
-        && let Some(face_line) = face_line
-    {
+    if let (Some(line_height), Some(face_line)) = (line_height, face_line) {
         raster.cell_size.y = raster
             .cell_size
             .y

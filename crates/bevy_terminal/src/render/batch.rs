@@ -10,7 +10,7 @@ mod scene;
 mod shaping;
 mod sprite;
 use gpu::{extract_batch_scenes, init_batch_pipelines, load_shader, render_batch_scenes};
-use metrics::{RasterMetrics, measure_advance, physical_config, refine_metrics, resolve_metrics};
+use metrics::{RasterMetrics, initial_raster, measure_advance, refine_metrics};
 use quad::QuadInstance;
 use scene::{Repaint, RowStates, SceneInput, SceneScratch, build_scene};
 use shaping::{AtlasUpload, ShapeCaches, UnifiedGlyphAtlas};
@@ -1128,39 +1128,40 @@ fn sync_terminal(
         repaint_rows: rows,
         ..
     } = state;
-    // An unmeasured cell is not geometry: no scene or measured geometry is
-    // published until the selected face shapes.
-    if config.sizing.needs_advance() && measure.advance.is_none() {
-        let advance = measure_advance(
-            &config.font,
-            &text.fonts,
-            &mut text.text_pipeline,
-            &mut text.font_cx,
-            &mut text.layout_cx,
-        )
-        .map_err(|error| ShapingFailure::Advance {
-            font: config.font.regular.clone(),
-            error,
-        })?;
-        measure.advance = Some(advance);
-    }
-    let metrics = resolve_metrics(config, measure.advance);
-    let requested = physical_config(metrics, raster_scale);
     // A font or a cell larger than a texture cannot be measured. A grid that
     // is too large can: its cell is measured first, to say which grid fits.
     // Each side is asked, as a side that is not a number fits nothing.
     let fits = |pixels: f32| pixels <= texture_limit as f32;
     let cell_fits = |cell: Vec2| fits(cell.x) && fits(cell.y);
-    if !fits(requested.font_size) || !cell_fits(requested.cell_size) {
-        return Err(TerminalFailure::TextureTooLarge.into());
-    }
     // Glyphs cached for other metrics go with them.
     let text_assets_changed = measure.raster.is_none();
     let raster = if let Some(raster) = measure.raster {
         raster
     } else {
+        // An unmeasured cell is not geometry: no scene or measured geometry
+        // is published until the selected face shapes.
+        let advance = || match measure.advance {
+            Some(advance) => Ok(advance),
+            None => measure_advance(
+                &config.font,
+                &text.fonts,
+                &mut text.text_pipeline,
+                &mut text.font_cx,
+                &mut text.layout_cx,
+            )
+            .map(|advance| *measure.advance.insert(advance))
+            .map_err(|error| ShapingFailure::Advance {
+                font: config.font.regular.clone(),
+                error,
+            }),
+        };
+        let (requested, line_height) = initial_raster(config.sizing, raster_scale, advance)?;
+        // The font checked is the one probes rasterize.
+        if !fits(requested.font_size) || !cell_fits(requested.cell_size) {
+            return Err(TerminalFailure::TextureTooLarge.into());
+        }
         let mut cx = text.context();
-        let raster = refine_metrics(config, measure.advance, requested, &mut cx);
+        let raster = refine_metrics(config, line_height, requested, &mut cx);
         if let Some(failure) = cx.failure {
             return Err(failure.into());
         }
@@ -1168,9 +1169,11 @@ fn sync_terminal(
         glyph_atlas.clear();
         *measure.raster.insert(raster)
     };
-    // Refining the cell to the font can grow it past the limit.
+    // Refining the cell to the font can grow it past the limit, and metrics
+    // kept from an earlier update must fit the current one.
     let size = terminal_pixel_size(grid.size(), &raster);
-    if size.max_element() > texture_limit || !cell_fits(raster.cell_size) {
+    if size.max_element() > texture_limit || !cell_fits(raster.cell_size) || !fits(raster.font_size)
+    {
         return Err(TerminalFailure::TextureTooLarge.into());
     }
     let blink = BlinkPhases::at(elapsed, config);

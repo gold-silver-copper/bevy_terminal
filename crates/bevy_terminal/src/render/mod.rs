@@ -232,17 +232,6 @@ impl TerminalSizing {
             } => positive(cell_size.x) && positive(cell_size.y) && positive(font_size),
         }
     }
-
-    fn needs_advance(self) -> bool {
-        !matches!(self, Self::Fixed { .. })
-    }
-
-    fn line_height(self) -> f32 {
-        match self {
-            Self::FromFont { line_height, .. } => line_height,
-            Self::FitCellWidth(_) | Self::Fixed { .. } => 1.0,
-        }
-    }
 }
 
 impl Default for TerminalSizing {
@@ -440,7 +429,7 @@ impl ResolvedStyle {
 
 #[cfg(test)]
 mod tests {
-    use super::batch::metrics::{GlyphBox, centered_offset, resolve_metrics, snap};
+    use super::batch::metrics::{GlyphBox, centered_offset, snap};
     use super::*;
     use crate::scene::{TerminalColor, TerminalStyle};
 
@@ -478,14 +467,6 @@ mod tests {
                 .is_valid()
             );
         }
-        assert_eq!(
-            TerminalSizing::FromFont {
-                font_size: 16.0,
-                line_height: 0.9
-            }
-            .line_height(),
-            0.9
-        );
     }
 
     #[test]
@@ -653,52 +634,6 @@ mod tests {
             exact.resolve(Face::BoldItalic),
             (&bold, FontWeight::BOLD, FontStyle::Normal)
         );
-    }
-
-    #[test]
-    fn font_size_selection_uses_measured_advance_or_explicit_pixels() {
-        let config = TerminalRenderConfig {
-            sizing: TerminalSizing::FitCellWidth(Vec2::new(11.0, 20.0)),
-            ..default()
-        };
-        // A font whose advance is 0.6 em measures 38.4 px at the 64 px probe.
-        let fitted = resolve_metrics(&config, Some(38.4));
-        assert!((fitted.font_size - 11.0 / 0.6).abs() < 1e-3);
-        assert_eq!(fitted.cell_size, Vec2::new(11.0, 20.0));
-        assert_eq!(resolve_metrics(&config, None).font_size, 16.0);
-        let explicit = TerminalRenderConfig {
-            sizing: TerminalSizing::Fixed {
-                cell_size: Vec2::new(11.0, 20.0),
-                font_size: 18.0,
-            },
-            ..config.clone()
-        };
-        assert_eq!(resolve_metrics(&explicit, Some(38.4)).font_size, 18.0);
-        assert_eq!(resolve_metrics(&explicit, None).font_size, 18.0);
-
-        // Before refinement, font-driven cells have a measured width and a
-        // placeholder height; refinement replaces it with the measured line box.
-        let from_font = TerminalRenderConfig {
-            sizing: TerminalSizing::FromFont {
-                font_size: 20.0,
-                line_height: 1.0,
-            },
-            ..config
-        };
-        let metrics = resolve_metrics(&from_font, Some(38.4));
-        assert_eq!(metrics.font_size, 20.0);
-        assert!((metrics.cell_size.x - 12.0).abs() < 1e-4);
-        assert_eq!(metrics.cell_size.y, 1.0);
-        assert_eq!(resolve_metrics(&from_font, None).cell_size, Vec2::ONE);
-        // Zooming changes the cell.
-        let zoomed = TerminalRenderConfig {
-            sizing: TerminalSizing::FromFont {
-                font_size: 30.0,
-                line_height: 1.0,
-            },
-            ..from_font.clone()
-        };
-        assert!((resolve_metrics(&zoomed, Some(38.4)).cell_size.x - 18.0).abs() < 1e-4);
     }
 
     #[test]
