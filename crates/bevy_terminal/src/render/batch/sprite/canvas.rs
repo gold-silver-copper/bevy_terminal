@@ -66,6 +66,13 @@ pub(crate) struct Path {
 }
 
 impl Path {
+    /// A straight contour; fill closes it implicitly, stroke honors `closed`.
+    pub(super) fn polyline(points: impl IntoIterator<Item = DVec2>, closed: bool) -> Self {
+        Self {
+            contours: vec![(points.into_iter().collect(), closed)],
+        }
+    }
+
     pub(crate) fn move_to(&mut self, x: f64, y: f64) -> &mut Self {
         self.contours.push((vec![DVec2::new(x, y)], false));
         self
@@ -281,12 +288,7 @@ impl Canvas {
     }
 
     pub(crate) fn triangle(&mut self, points: [DVec2; 3], shade: Shade) {
-        let mut path = Path::default();
-        path.move_to(points[0].x, points[0].y)
-            .line_to(points[1].x, points[1].y)
-            .line_to(points[2].x, points[2].y)
-            .close();
-        self.fill_path(&path, shade);
+        self.fill_path(&Path::polyline(points, true), shade);
     }
 
     /// A circle of `radius`: filled, or stroked inside its edge `stroke`
@@ -308,9 +310,7 @@ impl Canvas {
 
     /// Strokes a straight line with butt caps.
     pub(crate) fn line(&mut self, from: DVec2, to: DVec2, width: f64, shade: Shade) {
-        let mut path = Path::default();
-        path.move_to(from.x, from.y).line_to(to.x, to.y);
-        self.stroke_path(&path, width, shade);
+        self.stroke_path(&Path::polyline([from, to], false), width, shade);
     }
 
     pub(crate) fn invert(&mut self) {

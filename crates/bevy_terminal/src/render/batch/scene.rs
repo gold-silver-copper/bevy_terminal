@@ -301,6 +301,8 @@ pub(super) fn build_scene(
         },
         styles: &mut *styles,
         styles_row: None,
+        prev_runs,
+        current_runs,
         #[cfg(test)]
         probe: probe_glyphs,
     };
@@ -321,15 +323,7 @@ pub(super) fn build_scene(
             continue;
         };
         paint.painted = true;
-        current_runs.clear();
-        painter.backgrounds(
-            row,
-            background_rects,
-            prev_runs,
-            current_runs,
-            &mut paint.backgrounds,
-        );
-        std::mem::swap(prev_runs, current_runs);
+        painter.backgrounds(row, background_rects, &mut paint.backgrounds);
         let first = placed.len();
         painter.cells(row, placed, Some(decorations));
         let row_top = f32::from(row) * cell_height;
@@ -354,13 +348,7 @@ pub(super) fn build_scene(
     let mut reordered = false;
     for (row, paint) in (0..height).zip(painting.iter_mut()) {
         if paint.repaint && !paint.painted {
-            painter.backgrounds(
-                row,
-                background_rects,
-                prev_runs,
-                current_runs,
-                &mut paint.backgrounds,
-            );
+            painter.backgrounds(row, background_rects, &mut paint.backgrounds);
             painter.cells(row, placed, Some(decorations));
             paint.painted = true;
             reordered = true;
@@ -525,8 +513,7 @@ pub(super) fn build_scene(
         destination_size: size.as_uvec2(),
         instances,
         batches,
-        clear: full,
-        clear_color: config.theme.background,
+        clear: full.then_some(config.theme.background),
     }
 }
 
@@ -566,6 +553,10 @@ struct RowPainter<'a, 'w> {
     styles: &'a mut Vec<ResolvedStyle>,
     /// The row `styles` currently holds.
     styles_row: Option<u16>,
+    /// The previous row's background runs, which a full scene's runs merge
+    /// with, and the current row's.
+    prev_runs: &'a mut Vec<usize>,
+    current_runs: &'a mut Vec<usize>,
     #[cfg(test)]
     probe: Option<&'a mut Vec<super::probe::ProbeGlyph>>,
 }
@@ -591,8 +582,6 @@ impl RowPainter<'_, '_> {
         &mut self,
         row: u16,
         rects: &mut Vec<(Rect, LinearRgba)>,
-        mut prev_runs: &[usize],
-        current_runs: &mut Vec<usize>,
         luminances: &mut Vec<BackgroundRun>,
     ) {
         let raster = self.raster;
@@ -612,6 +601,8 @@ impl RowPainter<'_, '_> {
             ));
         }
         self.resolve_styles(row);
+        self.current_runs.clear();
+        let mut prev_runs = &self.prev_runs[..];
         let mut start = 0;
         for run in self.styles.chunk_by(|a, b| a.background == b.background) {
             let Some(color) = run.first().map(|style| style.background) else {
@@ -642,13 +633,20 @@ impl RowPainter<'_, '_> {
                     raster.cell_size.y,
                 );
                 if self.full {
-                    merge_background_rect(rects, &mut prev_runs, current_runs, geometry, color);
+                    merge_background_rect(
+                        rects,
+                        &mut prev_runs,
+                        self.current_runs,
+                        geometry,
+                        color,
+                    );
                 } else {
                     rects.push((geometry, color));
                 }
             }
             start = end;
         }
+        std::mem::swap(self.prev_runs, self.current_runs);
     }
 
     /// Places `row`'s glyphs into `placed`; with `decorations`, also records
@@ -692,19 +690,21 @@ impl RowPainter<'_, '_> {
                 // rectangles, drawn as solid quads in the glyphs' paint order
                 // (combined quadrants overlap at odd sizes, so they are drawn
                 // from the atlas instead).
-                placed.push(PlacedGlyph {
-                    row,
-                    texture: self.shape.atlas.id,
-                    geometry: pixel_rect(
-                        cell_x + x0 as f32,
-                        cell_y + y0 as f32,
-                        (x1 - x0) as f32,
-                        (y1 - y0) as f32,
-                    ),
-                    uv: Vec4::ZERO,
-                    color: style.foreground,
-                    ink: PlacedInk::Solid,
-                });
+                if x0 < x1 && y0 < y1 {
+                    placed.push(PlacedGlyph {
+                        row,
+                        texture: self.shape.atlas.id,
+                        geometry: pixel_rect(
+                            cell_x + x0 as f32,
+                            cell_y + y0 as f32,
+                            (x1 - x0) as f32,
+                            (y1 - y0) as f32,
+                        ),
+                        uv: Vec4::ZERO,
+                        color: style.foreground,
+                        ink: PlacedInk::Solid,
+                    });
+                }
             } else if symbol != " " && !symbol.is_empty() {
                 // Sprites span their cells, like Ghostty's `gridWidth`; other
                 // runs may use Ghostty's `constraintWidth`.
@@ -860,10 +860,6 @@ pub(super) fn luminance(color: impl Into<LinearRgba>) -> f32 {
 /// grid graphics), adjusting its atlas coordinates so the visible texels stay
 /// in place.
 pub(super) fn clip_glyph_to_row(glyph: Rect, uv: Vec4, cell: Rect) -> Option<(Rect, Vec4)> {
-    if glyph.width() <= 0.0 || glyph.height() <= 0.0 || cell.width() <= 0.0 || cell.height() <= 0.0
-    {
-        return None;
-    }
     let clipped = glyph.intersect(cell);
     if clipped.is_empty() {
         return None;
@@ -943,6 +939,77 @@ impl SceneQuads {
     ) {
         for quad in quads {
             self.push(texture, blend, quad);
+        }
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn empty_eighth_blocks_keep_background_and_decorations_without_shaping() {
+    use super::{TextResources, metrics::initial};
+    use crate::render::TerminalSizing;
+    use crate::scene::{TerminalColor, TerminalStyle};
+    use bevy::ecs::system::SystemState;
+
+    let mut app = App::new();
+    app.add_plugins((bevy::asset::AssetPlugin::default(), bevy::text::TextPlugin))
+        .init_asset::<Image>();
+    let mut system = SystemState::<TextResources>::new(app.world_mut());
+    let mut text = system.get_mut(app.world_mut()).unwrap();
+    let mut cx = text.context();
+    for (symbol, extent, glyph_quads) in [
+        ("▁", Vec2::new(12.0, 3.0), 0),
+        ("▏", Vec2::new(3.0, 12.0), 0),
+        ("█", Vec2::new(12.0, 24.0), 1),
+    ] {
+        let config = TerminalRenderConfig {
+            sizing: TerminalSizing::Fixed {
+                cell_size: extent,
+                font_size: 10.0,
+            },
+            ..default()
+        };
+        let (raster, _) = initial(&config, 38.4);
+        assert_eq!(raster.cell_size, extent);
+        let mut grid = TerminalGrid::new((1, 1));
+        let mut cell = TerminalCell::new(symbol);
+        cell.style = TerminalStyle::new().bg(TerminalColor::Rgb(20, 40, 80));
+        cell.style.flags = StyleFlags::UNDERLINED | StyleFlags::CROSSED_OUT;
+        grid.set_cell((0, 0), &cell);
+        let mut scratch = SceneScratch::default();
+        let mut stats = TerminalStats::default();
+        let scene = build_scene(
+            SceneInput {
+                grid: &grid,
+                config: &config,
+                palette: &Palette::new(&config.theme),
+                raster,
+                repaint: Repaint::Full,
+                destination: AssetId::default(),
+                blink: BlinkPhases {
+                    cursor_hidden: true,
+                    ..default()
+                },
+            },
+            &mut cx,
+            &mut ShapeCaches::default(),
+            &mut UnifiedGlyphAtlas::default(),
+            &mut scratch,
+            &mut RowStates::default(),
+            &mut stats,
+        );
+        assert_eq!(stats.shape_misses, 0, "{symbol}");
+        assert_eq!(scratch.background_rects.len(), 1, "{symbol}");
+        assert_eq!(scratch.decorations.len(), 2, "{symbol}");
+        assert_eq!(stats.glyph_quads, glyph_quads, "{symbol}");
+        assert_eq!(scene.instances.len(), 3 + glyph_quads as usize, "{symbol}");
+        if glyph_quads == 1 {
+            assert_eq!(scratch.placed.len(), 1);
+            assert_eq!(scratch.placed[0].ink, PlacedInk::Solid);
+            assert_eq!(
+                scratch.placed[0].geometry,
+                pixel_rect(0.0, 0.0, extent.x, extent.y)
+            );
         }
     }
 }

@@ -5,7 +5,7 @@
 use super::box_drawing::{Style, diagonal, lines};
 use super::canvas::{Canvas, Path, Shade};
 use super::shapes::{LEFT, LOWER, RIGHT, UPPER, block, corner_triangle_shade, full};
-use super::{Corner, Edge, Fraction, Horizontal, Metrics, Vertical, fill, fill_grid};
+use super::{ARC_KAPPA, Corner, Edge, Fraction, Horizontal, Metrics, Vertical, fill, fill_grid};
 use bevy::math::DVec2;
 
 /// The cells (bits row-major from the lowest, in a 2 × 4 grid) of the octants
@@ -160,30 +160,29 @@ pub(super) fn draw(codepoint: u32, canvas: &mut Canvas, metrics: Metrics) {
         0x1fbce => block(metrics, canvas, LEFT, 2.0 / 3.0, 1.0, Shade::On),
         0x1fbcf => block(metrics, canvas, LEFT, 1.0 / 3.0, 1.0, Shade::On),
         0x1fbd0..=0x1fbdf => cell_diagonals(codepoint, canvas, metrics),
-        0x1fbe0..=0x1fbef => {
-            use Horizontal::{Center as C, Left as L, Right as R};
-            use Vertical::{Bottom as B, Middle as M, Top as T};
-            match codepoint {
-                0x1fbe0 => circle(metrics, canvas, (C, T), false),
-                0x1fbe1 => circle(metrics, canvas, (R, M), false),
-                0x1fbe2 => circle(metrics, canvas, (C, B), false),
-                0x1fbe3 => circle(metrics, canvas, (L, M), false),
-                0x1fbe4 => block(metrics, canvas, UPPER, 0.5, 0.5, Shade::On),
-                0x1fbe5 => block(metrics, canvas, LOWER, 0.5, 0.5, Shade::On),
-                0x1fbe6 => block(metrics, canvas, LEFT, 0.5, 0.5, Shade::On),
-                0x1fbe7 => block(metrics, canvas, RIGHT, 0.5, 0.5, Shade::On),
-                0x1fbe8 => circle(metrics, canvas, (C, T), true),
-                0x1fbe9 => circle(metrics, canvas, (R, M), true),
-                0x1fbea => circle(metrics, canvas, (C, B), true),
-                0x1fbeb => circle(metrics, canvas, (L, M), true),
-                0x1fbec => circle(metrics, canvas, (R, T), true),
-                0x1fbed => circle(metrics, canvas, (L, B), true),
-                0x1fbee => circle(metrics, canvas, (R, B), true),
-                _ => circle(metrics, canvas, (L, T), true),
+        0x1fbe0..=0x1fbe3 | 0x1fbe8..=0x1fbeb => {
+            if let Some(&pos) = [UPPER, RIGHT, LOWER, LEFT].get((codepoint & 3) as usize) {
+                circle(metrics, canvas, pos, codepoint >= 0x1fbe8);
+            }
+        }
+        0x1fbe4..=0x1fbe7 => {
+            if let Some(&pos) = [UPPER, LOWER, LEFT, RIGHT].get((codepoint & 3) as usize) {
+                block(metrics, canvas, pos, 0.5, 0.5, Shade::On);
+            }
+        }
+        0x1fbec..=0x1fbef => {
+            use Horizontal::{Left as L, Right as R};
+            use Vertical::{Bottom as B, Top as T};
+            if let Some(&pos) = [(R, T), (L, B), (R, B), (L, T)].get((codepoint & 3) as usize) {
+                circle(metrics, canvas, pos, true);
             }
         }
         0x1cc1b..=0x1cc1e => box_corners(codepoint, canvas, metrics),
-        0x1cc21..=0x1cc2f => separated_quadrants(codepoint, canvas, metrics),
+        0x1cc21..=0x1cc2f | 0x1ce51..=0x1ce8f => {
+            for [x0, y0, x1, y1] in separated_grid(codepoint, metrics) {
+                canvas.box_(x0, y0, x1, y1, Shade::On);
+            }
+        }
         0x1cc30..=0x1cc3f => {
             // (x, y, width, height) in pieces of the circle and its corner.
             let (x, y, w, h, corner) = match codepoint {
@@ -212,22 +211,14 @@ pub(super) fn draw(codepoint: u32, canvas: &mut Canvas, metrics: Metrics) {
             }
         }
         0x1ce00 => {
-            circle(metrics, canvas, (Horizontal::Left, Vertical::Middle), false);
-            circle(
-                metrics,
-                canvas,
-                (Horizontal::Right, Vertical::Middle),
-                false,
-            );
+            for pos in [LEFT, RIGHT] {
+                circle(metrics, canvas, pos, false);
+            }
         }
         0x1ce01 => {
-            circle(metrics, canvas, (Horizontal::Center, Vertical::Top), false);
-            circle(
-                metrics,
-                canvas,
-                (Horizontal::Center, Vertical::Bottom),
-                false,
-            );
+            for pos in [UPPER, LOWER] {
+                circle(metrics, canvas, pos, false);
+            }
         }
         0x1ce0b => {
             circle_piece(canvas, metrics, (0.0, 0.0, 1.0, 0.5), Corner::TopLeft);
@@ -251,7 +242,6 @@ pub(super) fn draw(codepoint: u32, canvas: &mut Canvas, metrics: Metrics) {
                 _ => canvas.box_(0, h - t, w.div_euclid(2), h, Shade::On),
             }
         }
-        0x1ce51..=0x1ce8f => separated_sextants(codepoint, canvas, metrics),
         // U+1CE90–1CEAF.
         _ => {
             let q = Fraction::quarters;
@@ -304,12 +294,11 @@ fn smooth_mosaic(pattern: [u8; 12], canvas: &mut Canvas, metrics: Metrics) {
         (m[2], right, top),
         (m[1] && (!m[2] || !m[0]), center, top),
     ];
-    let mut path = Path::default();
-    for (_, x, y) in corners.into_iter().filter(|(on, _, _)| *on) {
-        path.line_to(x, y);
-    }
-    path.close();
-    canvas.fill_path(&path, Shade::On);
+    let points = corners
+        .into_iter()
+        .filter(|(on, _, _)| *on)
+        .map(|(_, x, y)| DVec2::new(x, y));
+    canvas.fill_path(&Path::polyline(points, true), Shade::On);
 }
 
 /// The horizontal bar between the `n`th and next eighth of the cell.
@@ -393,34 +382,29 @@ fn blocks(codepoint: u32, canvas: &mut Canvas, metrics: Metrics) {
 /// Diagonal hatching, falling (`🮘`) or rising (`🮙`), clipped to the cell.
 fn hatching(rising: bool, canvas: &mut Canvas, metrics: Metrics) {
     canvas.clip_to_cell();
-    let thick = metrics.box_thickness;
-    let count = (metrics.cell_width / (2 * thick)).max(1);
-    let (width, height) = (
-        f64::from(metrics.cell_width),
-        f64::from(metrics.cell_height),
-    );
-    let stride = (width / f64::from(count)).round();
-    for i in 0..=2 * count {
+    let thick = f64::from(metrics.box_thickness);
+    for (top, bottom) in hatch_lines(metrics, rising) {
+        canvas.line(top, bottom, thick, Shade::On);
+    }
+}
+
+pub(super) fn hatch_lines(metrics: Metrics, rising: bool) -> impl Iterator<Item = (DVec2, DVec2)> {
+    let count = (metrics.cell_width / (2 * metrics.box_thickness)).max(1);
+    let (width, height) = metrics.size();
+    let stride = width / f64::from(count);
+    (0..=2 * count).map(move |i| {
         let offset = f64::from(i as i32 - count as i32) * stride;
         let (top, bottom) = if rising {
             (width + offset, offset)
         } else {
             (offset, width + offset)
         };
-        canvas.line(
-            DVec2::new(top, 0.0),
-            DVec2::new(bottom, height),
-            f64::from(thick),
-            Shade::On,
-        );
-    }
+        (DVec2::new(top, 0.0), DVec2::new(bottom, height))
+    })
 }
 
 fn edge_triangle(metrics: Metrics, canvas: &mut Canvas, edge: Edge) {
-    let (width, height) = (
-        f64::from(metrics.cell_width),
-        f64::from(metrics.cell_height),
-    );
+    let (width, height) = metrics.size();
     let (middle, center) = ((height / 2.0).round(), (width / 2.0).round());
     let (a, b) = match edge {
         Edge::Top => (DVec2::new(width, 0.0), DVec2::new(0.0, 0.0)),
@@ -435,10 +419,7 @@ fn edge_triangle(metrics: Metrics, canvas: &mut Canvas, edge: Edge) {
 /// (bits top-left, top-right, bottom-left, bottom-right from the lowest).
 fn corner_diagonal_lines(metrics: Metrics, canvas: &mut Canvas, corners: u32) {
     let thick = f64::from(metrics.box_thickness);
-    let (width, height) = (
-        f64::from(metrics.cell_width),
-        f64::from(metrics.cell_height),
-    );
+    let (width, height) = metrics.size();
     let cx = f64::from(metrics.cell_width / 2 + metrics.cell_width % 2);
     let cy = f64::from(metrics.cell_height / 2 + metrics.cell_height % 2);
     let point = DVec2::new;
@@ -505,10 +486,7 @@ fn checkerboard(metrics: Metrics, canvas: &mut Canvas, parity: u32) {
 
 /// The pixel position of a cell corner, edge midpoint or center.
 fn position(metrics: Metrics, (horizontal, vertical): Position) -> DVec2 {
-    let (width, height) = (
-        f64::from(metrics.cell_width),
-        f64::from(metrics.cell_height),
-    );
+    let (width, height) = metrics.size();
     DVec2::new(
         match horizontal {
             Horizontal::Left => 0.0,
@@ -540,69 +518,48 @@ fn circle(metrics: Metrics, canvas: &mut Canvas, center: Position, filled: bool)
 fn box_corners(codepoint: u32, canvas: &mut Canvas, metrics: Metrics) {
     let (w, h) = (metrics.cell_width as i32, metrics.cell_height as i32);
     let t = metrics.box_thickness as i32;
-    match codepoint {
-        0x1cc1b => {
-            lines(
-                metrics,
-                canvas,
-                [Style::None, Style::Light, Style::None, Style::Light],
-            );
-            canvas.box_(w - t, 0, w, h.div_euclid(2), Shade::On);
-        }
-        0x1cc1c => {
-            lines(
-                metrics,
-                canvas,
-                [Style::None, Style::Light, Style::None, Style::Light],
-            );
-            canvas.box_(w - t, h.div_euclid(2), w, h, Shade::On);
-        }
-        0x1cc1d => {
-            canvas.box_(0, 0, w, t, Shade::On);
-            canvas.box_(0, 0, t, h.div_euclid(2), Shade::On);
-        }
-        _ => {
-            canvas.box_(0, h - t, w, h, Shade::On);
-            canvas.box_(0, h.div_euclid(2), t, h, Shade::On);
-        }
+    let upper = matches!(codepoint, 0x1cc1b | 0x1cc1d);
+    let (y0, y1) = if upper { (0, h / 2) } else { (h / 2, h) };
+    if codepoint <= 0x1cc1c {
+        lines(
+            metrics,
+            canvas,
+            [Style::None, Style::Light, Style::None, Style::Light],
+        );
+        canvas.box_(w - t, y0, w, y1, Shade::On);
+    } else {
+        let bar = if upper { 0 } else { h - t };
+        canvas.box_(0, bar, w, bar + t, Shade::On);
+        canvas.box_(0, y0, t, y1, Shade::On);
     }
 }
 
-/// U+1CC21–1CC2F: quadrants separated by gaps.
-fn separated_quadrants(codepoint: u32, canvas: &mut Canvas, metrics: Metrics) {
+/// The selected rectangles in row-major order for separated quadrants or
+/// sextants. Reversed bounds draw nothing.
+pub(super) fn separated_grid(codepoint: u32, metrics: Metrics) -> impl Iterator<Item = [i32; 4]> {
+    let (rows, bits) = if codepoint >= 0x1ce50 {
+        (3, codepoint - 0x1ce50)
+    } else {
+        (2, codepoint - 0x1cc20)
+    };
     let (width, height) = (metrics.cell_width as i32, metrics.cell_height as i32);
-    let bits = codepoint - 0x1cc20;
     let gap = (width / 12).max(1);
-    let mid_x = gap * 2 + width % 2;
-    let mid_y = gap * 2 + height % 2;
-    let w = (width - gap * 2 - mid_x) / 2;
-    let h = (height - gap * 2 - mid_y) / 2;
-    for bit in (0..4).filter(|bit| bits & (1 << bit) != 0) {
-        let x = gap + bit % 2 * (w + mid_x);
-        let y = gap + bit / 2 * (h + mid_y);
-        canvas.box_(x, y, x + w, y + h, Shade::On);
-    }
-}
-
-/// U+1CE51–1CE8F: sextants separated by gaps.
-fn separated_sextants(codepoint: u32, canvas: &mut Canvas, metrics: Metrics) {
-    let (width, height) = (metrics.cell_width as i32, metrics.cell_height as i32);
-    let bits = codepoint - 0x1ce50;
-    let gap = (width / 12).max(1);
-    let mid_x = gap * 2 + width % 2;
-    let mid_y = gap * 2 + (height % 3).div_euclid(2);
-    let w = (width - gap * 2 - mid_x) / 2;
-    let h = (height - gap * 2 - mid_y * 2).div_euclid(3);
-    let h_middle = height - gap * 2 - mid_y * 2 - h * 2;
-    for bit in (0..6).filter(|bit| bits & (1 << bit) != 0) {
-        let x = gap + bit % 2 * (w + mid_x);
-        let (y, row_height) = match bit / 2 {
-            0 => (gap, h),
-            1 => (gap + h + mid_y, h_middle),
-            _ => (gap + h + mid_y + h_middle + mid_y, h),
-        };
-        canvas.box_(x, y, x + w, y + row_height, Shade::On);
-    }
+    let mid_x = 2 * gap + width % 2;
+    let mid_y = 2 * gap + (height % rows) / (rows - 1);
+    let w = (width - 2 * gap - mid_x) / 2;
+    let usable = height - 2 * gap - (rows - 1) * mid_y;
+    let h = usable.div_euclid(rows);
+    (0..2 * rows)
+        .filter(move |bit| bits & (1 << bit) != 0)
+        .map(move |bit| {
+            let x = gap + bit % 2 * (w + mid_x);
+            let (y, row_height) = match bit / 2 {
+                0 => (gap, h),
+                1 if rows == 3 => (gap + h + mid_y, usable - 2 * h),
+                _ => (height - gap - h, h),
+            };
+            [x, y, x + w, y + row_height]
+        })
 }
 
 /// A quarter of an ellipse spanning `(x, y, w, h)` cells' worth of pieces,
@@ -630,13 +587,9 @@ pub(super) fn ellipse_piece(
     (x, y, w, h): (f64, f64, f64, f64),
     corner: Corner,
 ) -> [DVec2; 4] {
-    let (width, height) = (
-        f64::from(metrics.cell_width),
-        f64::from(metrics.cell_height),
-    );
+    let (width, height) = metrics.size();
     let (wdth, hght) = (width * w, height * h);
-    let c = (std::f64::consts::SQRT_2 - 1.0) * 4.0 / 3.0;
-    let (cw, ch) = (c * wdth, c * hght);
+    let (cw, ch) = (ARC_KAPPA * wdth, ARC_KAPPA * hght);
     let ht = f64::from(metrics.box_thickness) * 0.5;
     // The x of the side the quarter reaches, and of its shoulder control.
     let (side, shoulder) = match corner {

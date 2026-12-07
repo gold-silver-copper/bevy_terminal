@@ -128,7 +128,7 @@ and size its own UI or mesh from measured logical dimensions.
 `RasterConfig.scale` is always explicit and defaults to `1.0`. The application
 chooses its window/camera/UI policy and updates configuration before sync.
 Non-finite/non-positive values fall back to `1.0`; positive values clamp to
-`1..=8`. Physical cells snap to pixels; logical geometry may remain fractional.
+`0.25..=8.0`. Physical cells snap to pixels; logical geometry may remain fractional.
 There is no presentation-dependent or primary-window-dependent scale behavior.
 
 ## Sizing and fonts

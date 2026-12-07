@@ -540,6 +540,21 @@ mod tests {
         (Modifier::CROSSED_OUT, StyleFlags::CROSSED_OUT),
     ];
 
+    /// The plugin's traits hold for every source type: a source that is not
+    /// `Clone`, `Copy`, `Default` or `Debug` does not take them away.
+    #[test]
+    fn plugin_traits_do_not_depend_on_the_source() {
+        struct Bare;
+        fn traits<T: Clone + Copy + Default + fmt::Debug>(plugin: T) -> String {
+            format!("{:?}", plugin.clone())
+        }
+        let _ = Bare;
+        let plugin = RatatuiSourcePlugin::<Bare>::default();
+        let copy = plugin;
+        assert!(traits(plugin).contains("Bare"));
+        assert_eq!(format!("{copy:?}"), format!("{plugin:?}"));
+    }
+
     #[test]
     fn geometry_is_reported_only_for_its_grid_size() {
         let mut backend = RatatuiBackend::new(4, 2);

@@ -149,25 +149,20 @@ impl CellGeometry {
     /// Returns the largest grid of these cells that fits `physical_size`
     /// pixels and a texture (at least 1×1, as [`grid_for`] bounds it, which
     /// is what a size that is negative or not a number gives). The texture
-    /// is a finite budget, so an infinite size fills it, where [`grid_for`]
+    /// is a finite budget, so a positive infinite size fills it, where [`grid_for`]
     /// alone, which has none, fits one cell. Whole pixels
     /// divide into whole cells exactly, which logical sizes do not at
     /// fractional scales: scale a logical size by [`Self::raster_scale`] only
     /// when no physical one is at hand.
     #[must_use]
     pub fn grid_for(&self, physical_size: Vec2) -> GridSize {
-        // What is not a number stays so, to fit one cell, where `min` alone
-        // would make it the limit.
+        // A scalar clamp leaves what is not a number so, to fit one cell,
+        // where `min` would make it the limit.
         let limit = self.texture_limit as f32;
-        let drawable = |pixels: f32| {
-            if pixels.is_nan() {
-                pixels
-            } else {
-                pixels.min(limit)
-            }
-        };
-        let size = Vec2::new(drawable(physical_size.x), drawable(physical_size.y));
-        grid_for(size, self.physical_size)
+        grid_for(
+            physical_size.map(|pixels| pixels.clamp(0.0, limit)),
+            self.physical_size,
+        )
     }
 }
 
@@ -265,16 +260,23 @@ pub fn grid_for(logical_size: Vec2, cell_size: Vec2) -> GridSize {
 /// Counters for the most recent scene update of one terminal; all zero on
 /// frames that produced no terminal work. An update that fails submits no
 /// payload, so it reports only its shape misses (and scene time).
+///
+/// Quads are counted by the pass that paints them, not by their kind: a
+/// solid block element is drawn in the glyph pass, and a partial repaint's
+/// row clears in the background pass.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Component)]
 #[non_exhaustive]
 pub struct TerminalStats {
     /// Rows rebuilt into the latest payload.
     pub changed_rows: u32,
-    /// Solid rectangles (backgrounds, decorations, cursor) in the latest payload.
+    /// Quads of the background (row clears included), decoration and
+    /// cursor passes in the latest payload.
     pub solid_quads: u32,
-    /// Glyph rectangles in the latest payload.
+    /// Quads of the glyph pass (solid block elements included) in the latest
+    /// payload.
     pub glyph_quads: u32,
-    /// Draw batches (one per glyph-atlas switch) in the latest payload.
+    /// Draw batches in the latest payload: consecutive quads share one while
+    /// they use the same texture and blending.
     pub draw_batches: u32,
     /// Shape-cache misses in the latest update.
     pub shape_misses: u32,

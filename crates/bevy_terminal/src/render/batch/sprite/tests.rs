@@ -14,7 +14,7 @@ fn metrics(cell_width: u32, cell_height: u32, box_thickness: u32) -> Metrics {
 }
 
 fn sprites() -> impl Iterator<Item = u32> {
-    (0x2500..=0x1ceaf).filter(|codepoint| is_sprite(*codepoint))
+    (0x2500..=0x1fbef).filter(|codepoint| is_sprite(*codepoint))
 }
 
 /// The coverage of `codepoint` inside the cell, row by row; ink drawn
@@ -585,4 +585,385 @@ fn branch_glyphs_draw_their_own_lines_and_arcs() {
     draw(0xf5e8, metrics);
     let painted = shapes::BRANCH_MARKS.take();
     assert_eq!(painted, ["Horizontal", "BottomLeft", "TopLeft"]);
+}
+
+#[test]
+fn arc_centerlines_join_without_reversing() {
+    use Corner::{BottomLeft, BottomRight, TopLeft, TopRight};
+    for (w, h, t) in [(8, 16, 1), (16, 8, 1), (11, 21, 2), (1, 5, 3)] {
+        let m = metrics(w, h, t);
+        let (center, radius) = m.line_circle();
+        assert!(radius >= 0.0);
+        let size = DVec2::new(f64::from(w), f64::from(h));
+        let band_center = |side: u32| {
+            let start = side.saturating_sub(t) / 2;
+            f64::from(start + (start + t).min(side)) / 2.0
+        };
+        assert_eq!(center, DVec2::new(band_center(w), band_center(h)));
+        for (corner, right, bottom) in [
+            (TopLeft, false, false),
+            (TopRight, true, false),
+            (BottomLeft, false, true),
+            (BottomRight, true, true),
+        ] {
+            let points = box_drawing::arc_points(m, corner);
+            let [start, a, c1, c2, b, end] = points;
+            assert!(
+                points
+                    .iter()
+                    .all(|p| p.cmpge(DVec2::ZERO).all() && p.cmple(size).all()),
+                "{m:?} {corner:?}"
+            );
+            assert_eq!(
+                start,
+                DVec2::new(center.x, if bottom { size.y } else { 0.0 })
+            );
+            assert_eq!(end, DVec2::new(if right { size.x } else { 0.0 }, center.y));
+            assert_eq!(a.x, start.x);
+            assert_eq!(c1.x, a.x);
+            assert_eq!(b.y, end.y);
+            assert_eq!(c2.y, b.y);
+            assert_eq!(a.distance(center), radius);
+            assert_eq!(b.distance(center), radius);
+            assert!((a - start).dot(c1 - a) >= 0.0);
+            assert!((end - b).dot(b - c2) >= 0.0);
+        }
+    }
+}
+
+#[test]
+fn branch_node_pairs_reach_their_edges_with_rounded_arms() {
+    for m in [metrics(13, 27, 3), metrics(28, 14, 2)] {
+        let (center, r) = m.line_circle();
+        let t = m.box_thickness as i32;
+        let (w, h) = (m.cell_width as i32, m.cell_height as i32);
+        let (x, y) = ((w - t) / 2, (h - t) / 2);
+        let near = |c: f64| (c - r + f64::from(t) / 2.0).ceil() as i32;
+        let far = |c: f64| (c + r - f64::from(t) / 2.0).floor() as i32;
+        let arms = [
+            [x, 0, x + t, near(center.y)],
+            [far(center.x), y, w, y + t],
+            [x, far(center.y), x + t, h],
+            [0, y, near(center.x), y + t],
+        ];
+        assert_eq!(
+            shapes::node_arms(m, center, r),
+            arms,
+            "rounded arm bounds at {m:?}"
+        );
+        for (pair, edges) in [
+            "", "r", "l", "rl", "d", "u", "ud", "rd", "dl", "ur", "ul", "urd", "udl", "rdl", "url",
+            "urdl",
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            for outlined in [false, true] {
+                let mut expected = Canvas::new(m.cell_width, m.cell_height);
+                for (edge, [x0, y0, x1, y1]) in ['u', 'r', 'd', 'l'].into_iter().zip(arms) {
+                    if edges.contains(edge) {
+                        expected.box_(x0, y0, x1, y1, Shade::On);
+                    }
+                }
+                expected.circle(center, r, outlined.then_some(f64::from(t)));
+                let codepoint = 0xf5ee + 2 * pair as u32 + u32::from(outlined);
+                assert!(
+                    draw(codepoint, m) == expected.finish(),
+                    "node {edges:?}, outlined={outlined}, {m:?}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn polyline_fill_closes_but_stroke_honors_open_ends() {
+    use canvas::Path;
+    let render = |points: &[DVec2], closed, fill| {
+        let path = Path::polyline(points.iter().copied(), closed);
+        let mut canvas = Canvas::new(12, 12);
+        if fill {
+            canvas.fill_path(&path, Shade::On);
+        } else {
+            canvas.stroke_path(&path, 2.0, Shade::On);
+        }
+        canvas.finish()
+    };
+    let points = [
+        DVec2::new(2.0, 2.0),
+        DVec2::new(9.0, 6.0),
+        DVec2::new(2.0, 10.0),
+    ];
+    for closed in [false, true] {
+        for fill in [false, true] {
+            assert!(render(&[], closed, fill).is_none());
+            assert!(render(&points[..1], closed, fill).is_none());
+        }
+    }
+    assert!(render(&points, false, true) == render(&points, true, true));
+    let open = render(&points, false, false).unwrap();
+    let closed = render(&points, true, false).unwrap();
+    let at = |s: canvas::Sprite, p: IVec2| {
+        let at = p - s.offset;
+        s.alpha[(at.y as u32 * s.size.x + at.x as u32) as usize]
+    };
+    assert_eq!(
+        at(open, IVec2::new(2, 6)),
+        0,
+        "open stroke has no closing side"
+    );
+    assert!(
+        at(closed, IVec2::new(2, 6)) > 0,
+        "closed stroke has a closing side"
+    );
+}
+
+#[test]
+fn powerline_mirrors_include_the_canvas_padding() {
+    for m in [metrics(11, 21, 2), metrics(16, 9, 3), metrics(1, 5, 1)] {
+        for (original, mirror) in [
+            (0xe0b1, 0xe0b3),
+            (0xe0b4, 0xe0b6),
+            (0xe0b5, 0xe0b7),
+            (0xe0d2, 0xe0d4),
+        ] {
+            let expected = draw(original, m).map(|mut sprite| {
+                sprite.offset.x = m.cell_width as i32 - sprite.offset.x - sprite.size.x as i32;
+                for row in sprite.alpha.chunks_exact_mut(sprite.size.x as usize) {
+                    row.reverse();
+                }
+                sprite
+            });
+            assert!(draw(mirror, m) == expected, "U+{mirror:X} at {m:?}");
+        }
+    }
+    let m = metrics(16, 16, 2);
+    for codepoint in [0xe0d2, 0xe0d4] {
+        let alpha = cell_alpha(codepoint, m);
+        assert!(alpha[7 * 16..9 * 16].iter().all(|a| *a == 0));
+        assert!(alpha[..7 * 16].iter().any(|a| *a > 0));
+        assert!(alpha[9 * 16..].iter().any(|a| *a > 0));
+    }
+}
+
+#[test]
+fn powerline_caps_end_on_their_horizontal_tangents() {
+    use canvas::Path;
+    for m in [metrics(10, 18, 2), metrics(5, 13, 1), metrics(13, 7, 2)] {
+        let (w, h) = m.size();
+        let r = w.min(h / 2.0);
+        let k = r * (std::f64::consts::SQRT_2 - 1.0) * 4.0 / 3.0;
+        for codepoint in [0xe0b4, 0xe0b5] {
+            let mut reference = Canvas::new(m.cell_width, m.cell_height);
+            let mut path = Path::default();
+            // The first and last cubic controls share the endpoints' y,
+            // giving horizontal tangents; the shoulder controls are vertical.
+            path.move_to(0.0, 0.0);
+            if codepoint == 0xe0b4 {
+                path.curve_to(k, 0.0, r, r - k, r, r)
+                    .line_to(r, h - r)
+                    .curve_to(r, h - r + k, k, h, 0.0, h);
+                reference.fill_path(path.close(), Shade::On);
+            } else {
+                path.line_to(1.0, 0.0)
+                    .curve_to(k, 0.0, r, r - k, r, r)
+                    .line_to(r, h - r)
+                    .curve_to(r, h - r + k, k, h, 1.0, h)
+                    .line_to(0.0, h);
+                reference.inner_stroke_path(&path, f64::from(m.box_thickness), Shade::On);
+            }
+            assert!(
+                draw(codepoint, m) == reference.finish(),
+                "U+{codepoint:X} at {m:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn braille_dots_form_a_bounded_grid_in_unicode_order() {
+    for (w, h) in [(1, 3), (2, 4), (8, 10), (11, 21), (13, 40), (20, 17)] {
+        let m = metrics(w, h, 1);
+        let dots = std::array::from_fn::<_, 8, _>(|i| draw(0x2800 | 1 << i, m));
+        if w < 2 || h < 4 {
+            assert!(dots.iter().all(Option::is_none));
+            continue;
+        }
+        let dots = dots.map(Option::unwrap);
+        let size = dots[0].size;
+        let origin = dots[0].offset;
+        let dx = dots[3].offset.x - origin.x;
+        let dy = dots[1].offset.y - origin.y;
+        assert_eq!(size.x, size.y);
+        assert!(dx >= size.x as i32 && dy >= size.y as i32);
+        for (dot, (col, row)) in dots.iter().zip([
+            (0, 0),
+            (0, 1),
+            (0, 2),
+            (1, 0),
+            (1, 1),
+            (1, 2),
+            (0, 3),
+            (1, 3),
+        ]) {
+            assert_eq!(dot.size, size);
+            assert_eq!(dot.offset, origin + IVec2::new(dx * col, dy * row));
+            assert!(dot.offset.cmpge(IVec2::ZERO).all());
+            assert!(
+                (dot.offset + size.as_ivec2())
+                    .cmple(IVec2::new(w as i32, h as i32))
+                    .all(),
+                "dot exceeds cell at {m:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn legacy_circles_use_their_own_centers_and_fill_styles() {
+    let m = metrics(18, 25, 2);
+    let (w, h) = m.size();
+    let point = DVec2::new;
+    let sides = [
+        point(w / 2.0, 0.0),
+        point(w, h / 2.0),
+        point(w / 2.0, h),
+        point(0.0, h / 2.0),
+    ];
+    let corners = [point(w, 0.0), point(0.0, h), point(w, h), point(0.0, 0.0)];
+    let check = |codepoint, centers: &[DVec2], stroke| {
+        let mut expected = Canvas::new(m.cell_width, m.cell_height);
+        expected.clip_to_cell();
+        for &center in centers {
+            expected.circle(center, w.min(h) / 2.0, stroke);
+        }
+        assert!(
+            draw(codepoint, m) == expected.finish(),
+            "U+{codepoint:X} at {m:?}"
+        );
+    };
+    let outline = Some(f64::from(m.box_thickness));
+    for (i, center) in sides.into_iter().enumerate() {
+        check(0x1fbe0 + i as u32, &[center], outline);
+        check(0x1fbe8 + i as u32, &[center], None);
+    }
+    for (i, center) in corners.into_iter().enumerate() {
+        check(0x1fbec + i as u32, &[center], None);
+    }
+    check(0x1ce00, &[sides[3], sides[1]], outline);
+    check(0x1ce01, &[sides[0], sides[2]], outline);
+}
+
+#[test]
+fn legacy_blocks_and_box_corner_bars_align_to_their_edges() {
+    let (w, h, t) = (18, 25, 2);
+    let m = metrics(w, h, t);
+    // Blocks round their size first, then align the trimmed opaque rectangle.
+    let (bw, bh) = (w / 2, h.div_ceil(2));
+    for (i, (left, top)) in [
+        ((w - bw) / 2, 0),
+        ((w - bw) / 2, h - bh),
+        (0, (h - bh) / 2),
+        (w - bw, (h - bh) / 2),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let sprite = draw(0x1fbe4 + i as u32, m).expect("block sprite");
+        assert_eq!(
+            (sprite.offset, sprite.size),
+            (IVec2::new(left as i32, top as i32), UVec2::new(bw, bh)),
+            "U+{:X}",
+            0x1fbe4 + i as u32
+        );
+        assert!(sprite.alpha.iter().all(|&a| a == 255));
+    }
+    let check_bars = |codepoint, bars: &[(i32, i32, i32, i32)]| {
+        let mut expected = Canvas::new(w, h);
+        for &(x0, y0, x1, y1) in bars {
+            expected.box_(x0, y0, x1, y1, Shade::On);
+        }
+        assert!(draw(codepoint, m) == expected.finish(), "U+{codepoint:X}");
+    };
+    let (wi, hi, ti) = (w as i32, h as i32, t as i32);
+    let mid = (hi - ti) / 2;
+    let half = hi / 2;
+    check_bars(0x1cc1b, &[(0, mid, wi, mid + ti), (wi - ti, 0, wi, half)]);
+    check_bars(0x1cc1c, &[(0, mid, wi, mid + ti), (wi - ti, half, wi, hi)]);
+    check_bars(0x1cc1d, &[(0, 0, wi, ti), (0, 0, ti, half)]);
+    check_bars(0x1cc1e, &[(0, hi - ti, wi, hi), (0, half, ti, hi)]);
+}
+
+#[test]
+fn separated_grid_preserves_row_order_and_shares_outer_gaps() {
+    for rows in [2_i32, 3] {
+        let base = if rows == 2 { 0x1cc20 } else { 0x1ce50 };
+        for w in [1_i32, 9, 28] {
+            for h in 1_i32..=26 {
+                let m = metrics(w as u32, h as u32, 1);
+                let gap = (w / 12).max(1);
+                let rects: Vec<_> =
+                    legacy::separated_grid(base + (1 << (2 * rows)) - 1, m).collect();
+                let usable = h - 2 * gap * rows - if rows == 2 { h % 2 } else { 2 * (h % 3 / 2) };
+                let outer_height = (f64::from(usable) / f64::from(rows)).floor() as i32;
+                for (bit, &[x0, y0, x1, y1]) in rects.iter().enumerate() {
+                    let codepoint = base + (1 << bit);
+                    assert_eq!(
+                        legacy::separated_grid(codepoint, m).collect::<Vec<_>>(),
+                        vec![[x0, y0, x1, y1]]
+                    );
+                    if bit % 2 == 0 {
+                        assert_eq!(x0, gap);
+                    } else {
+                        assert_eq!(x1, w - gap);
+                    }
+                    let row = bit as i32 / 2;
+                    if row == 0 {
+                        assert_eq!(y0, gap);
+                    }
+                    if row == rows - 1 {
+                        assert_eq!(y1, h - gap);
+                    }
+                    assert_eq!(
+                        y1 - y0,
+                        if rows == 3 && row == 1 {
+                            usable - 2 * outer_height
+                        } else {
+                            outer_height
+                        },
+                        "row {row}, {m:?}"
+                    );
+                    let sprite = draw(codepoint, m);
+                    if x1 <= x0 || y1 <= y0 {
+                        assert!(sprite.is_none(), "reversed bounds must not draw");
+                    } else {
+                        let sprite = sprite.unwrap();
+                        assert_eq!(sprite.offset, IVec2::new(x0, y0));
+                        assert_eq!(sprite.size, UVec2::new((x1 - x0) as u32, (y1 - y0) as u32));
+                    }
+                }
+                assert_eq!(rects.len(), 2 * rows as usize);
+            }
+        }
+    }
+}
+
+#[test]
+fn diagonal_hatching_repeats_at_both_cell_edges() {
+    for m in [metrics(22, 44, 2), metrics(9, 13, 2), metrics(1, 5, 3)] {
+        let (w, h) = m.size();
+        for rising in [false, true] {
+            let lines: Vec<_> = legacy::hatch_lines(m, rising).collect();
+            let count = (lines.len() - 1) / 2;
+            let period = lines[1].0.x - lines[0].0.x;
+            let equal = |a: f64, b: f64| (a - b).abs() <= 1e-10;
+            assert!(equal(period * count as f64, w), "{m:?}, rising={rising}");
+            for ((top, bottom), (next_top, next_bottom)) in lines.iter().zip(lines.iter().skip(1)) {
+                assert!(equal(next_top.x - top.x, period));
+                assert!(equal(next_bottom.x - bottom.x, period));
+                assert!(equal(bottom.x - top.x, if rising { -w } else { w }));
+                assert_eq!((top.y, bottom.y), (0.0, h));
+            }
+        }
+    }
 }
