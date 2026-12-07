@@ -84,6 +84,8 @@ pub(super) fn shape_run(
     layout: RunLayout<'_>,
     cx: &mut TextContext<'_>,
 ) -> Option<ShapedRun> {
+    #[cfg(test)]
+    tests::fail_planned_shape(cx, layout.config);
     if cx.failure.is_some() {
         return None;
     }
@@ -1071,6 +1073,22 @@ mod tests {
     use bevy::render::render_resource::{Extent3d, TextureDimension};
     use std::cell::Cell;
 
+    thread_local! {
+        /// How many more shapes on this thread succeed before one fails.
+        static SHAPES_BEFORE_FAILURE: Cell<Option<u32>> = const { Cell::new(None) };
+    }
+
+    /// Fails this shape when it is the one planned to fail.
+    pub(super) fn fail_planned_shape(cx: &mut TextContext<'_>, config: &TerminalRenderConfig) {
+        let left = SHAPES_BEFORE_FAILURE.get();
+        SHAPES_BEFORE_FAILURE.set(left.and_then(|left| left.checked_sub(1)));
+        if left == Some(0) {
+            cx.failure = Some(ShapingFailure::AtlasUnavailable {
+                fonts: Box::new(config.font.clone()),
+            });
+        }
+    }
+
     /// White RGBA8 pixels with the given alphas.
     fn white(alphas: &[u8]) -> Vec<u8> {
         alphas.iter().flat_map(|&a| [255, 255, 255, a]).collect()
@@ -1236,6 +1254,28 @@ mod tests {
         // The double-width arrow is shaped again to fit its one cell.
         assert!(fit(&mut cx, false).is_ok());
         assert!(matches!(fit(&mut cx, true), Err(None)));
+
+        // Through the shape cache: the first shape succeeds and shaping it
+        // again to fit fails, which draws and caches nothing.
+        cx.failure = None;
+        let (mut shapes, mut atlas) = (ShapeCaches::default(), UnifiedGlyphAtlas::default());
+        let mut stats = TerminalStats::default();
+        let mut context = ShapeContext {
+            layout,
+            cx: &mut cx,
+            shapes: &mut shapes,
+            atlas: &mut atlas,
+            stats: &mut stats,
+        };
+        SHAPES_BEFORE_FAILURE.set(Some(1));
+        assert!(cached_shape(&mut context, target).is_empty());
+        assert!(context.cx.failure.is_some());
+        assert_eq!(context.shapes.lookup(target.face, target.text, 1), None);
+        assert!(context.shapes.entries.is_empty());
+        // The next update shapes it afresh.
+        context.cx.failure = None;
+        assert!(!cached_shape(&mut context, target).is_empty());
+        assert!(context.shapes.lookup(target.face, target.text, 1).is_some());
     }
 
     #[test]

@@ -404,6 +404,106 @@ fn stretched_runs_keep_their_box_when_drawn_from_bevys_atlas() {
 }
 
 #[test]
+fn stretched_glyphs_drawn_from_bevys_atlas_sample_only_their_ink() {
+    use bevy::ecs::system::SystemState;
+    let mut app = text_app();
+    let font = app
+        .world_mut()
+        .resource_mut::<Assets<Font>>()
+        .add(Font::from_bytes(
+            include_bytes!("../../../assets/fonts/fidelity/FidelityNerdSymbols.ttf").to_vec(),
+        ));
+    for _ in 0..3 {
+        app.update();
+    }
+    let mut resources = SystemState::<TextResources>::new(app.world_mut());
+    let mut text = resources.get_mut(app.world_mut()).unwrap();
+    // One stretched flame in a cell wider than the largest atlas, so it is
+    // always drawn from Bevy's atlas.
+    let config = TerminalRenderConfig {
+        font: super::super::FontFaces::regular(font),
+        sizing: TerminalSizing::Fixed {
+            cell_size: Vec2::new(4200.0, 40.0),
+            font_size: 20.0,
+        },
+        ..default()
+    };
+    let shape = |text: &mut TextResources| {
+        let mut cx = text.context();
+        let requested = physical_config(resolve_metrics(&config, None), 1.0);
+        let raster = refine_metrics(&config, None, requested, &mut cx);
+        let (mut shapes, mut stats) = (ShapeCaches::default(), TerminalStats::default());
+        let mut atlas = UnifiedGlyphAtlas::default();
+        let mut context = ShapeContext {
+            layout: RunLayout {
+                config: &config,
+                raster,
+                viewport: Vec2::splat(8192.0),
+            },
+            cx: &mut cx,
+            shapes: &mut shapes,
+            atlas: &mut atlas,
+            stats: &mut stats,
+        };
+        let run = Run {
+            text: "\u{e0c0}",
+            face: Face::Regular,
+            columns: 1,
+        };
+        let glyphs = cached_shape(&mut context, run).into_owned();
+        assert!(context.cx.failure.is_none() && atlas.glyphs.is_empty());
+        let Ok([glyph]) = <[CachedGlyph; 1]>::try_from(glyphs) else {
+            panic!("one bitmap");
+        };
+        glyph
+    };
+    // The texels the flame is drawn from, in Bevy's atlas.
+    let drawn = shape(&mut text);
+    let mut image = text.images.get_mut(drawn.texture).unwrap();
+    let atlas = Vec2::new(image.width() as f32, image.height() as f32);
+    let rect = Rect::new(
+        drawn.uv.x * atlas.x,
+        drawn.uv.y * atlas.y,
+        drawn.uv.z * atlas.x,
+        drawn.uv.w * atlas.y,
+    );
+    assert!(rect.min.x > 0.0 && rect.min.y > 0.0, "{rect:?}");
+    // Clearing its outer columns and rows pads the bitmap with transparent
+    // texels; it is measured, and so drawn, by its remaining ink only.
+    let stride = image.width() as usize;
+    let data = image.data.as_mut().unwrap();
+    let mut ink: Option<Rect> = None;
+    for y in rect.min.y as usize..rect.max.y as usize {
+        for x in rect.min.x as usize..rect.max.x as usize {
+            let alpha = &mut data[(y * stride + x) * 4 + 3];
+            if x < rect.min.x as usize + 3 || y < rect.min.y as usize + 2 {
+                *alpha = 0;
+            } else if *alpha > 0 {
+                let texel = Rect::new(x as f32, y as f32, x as f32 + 1.0, y as f32 + 1.0);
+                ink = Some(ink.map_or(texel, |ink| ink.union(texel)));
+            }
+        }
+    }
+    drop(image);
+    let ink = ink.unwrap();
+    assert!(
+        ink.min.x > rect.min.x && ink.min.y > rect.min.y,
+        "{ink:?} in {rect:?}"
+    );
+    let cropped = shape(&mut text);
+    assert_eq!(cropped.texture, drawn.texture);
+    let expected = Vec4::new(
+        ink.min.x / atlas.x,
+        ink.min.y / atlas.y,
+        ink.max.x / atlas.x,
+        ink.max.y / atlas.y,
+    );
+    assert_eq!(cropped.uv, expected, "{ink:?} in {rect:?}");
+    // The cropped ink is still stretched over the whole cell.
+    assert_eq!((cropped.offset.x, cropped.size), (0.0, drawn.size));
+}
+
+#[test]
 fn failed_advance_discards_previous_measurement_and_pending_content() {
     use bevy::ecs::system::SystemState;
     let mut app = text_app();
@@ -2485,32 +2585,53 @@ fn coverage_is_split_where_its_background_changes() {
             include_bytes!("../../../assets/fonts/fidelity/FidelityWideSymbols.ttf").to_vec(),
         ));
     let backgrounds = [(200, 30, 30), (20, 20, 120)];
-    let mut terminal = TerminalGrid::new((2, 1));
-    for (x, (symbol, (r, g, b))) in ["∑", " "].into_iter().zip(backgrounds).enumerate() {
-        let style = TerminalStyle::new().bg(crate::scene::TerminalColor::Rgb(r, g, b));
-        terminal.set_cell((x as u16, 0), &TerminalCell::new(symbol).with_style(style));
-    }
-    let config = TerminalRenderConfig {
-        font: super::super::FontFaces::regular(regular),
-        sizing: TerminalSizing::FitCellWidth(Vec2::new(11.0, 20.0)),
-        ..default()
+    // The coverage quads of `∑` over a cell of each background.
+    let mut pieces = |backgrounds: [(u8, u8, u8); 2]| -> Vec<QuadInstance> {
+        let mut terminal = TerminalGrid::new((2, 1));
+        for (x, (symbol, (r, g, b))) in ["∑", " "].into_iter().zip(backgrounds).enumerate() {
+            let style = TerminalStyle::new().bg(crate::scene::TerminalColor::Rgb(r, g, b));
+            terminal.set_cell((x as u16, 0), &TerminalCell::new(symbol).with_style(style));
+        }
+        let config = TerminalRenderConfig {
+            font: super::super::FontFaces::regular(regular.clone()),
+            sizing: TerminalSizing::FitCellWidth(Vec2::new(11.0, 20.0)),
+            ..default()
+        };
+        let entity = app.world_mut().spawn((terminal, config)).id();
+        for _ in 0..6 {
+            app.update();
+        }
+        let scene = queued(app.world(), entity).unwrap();
+        (scene.instances.iter())
+            .filter(|quad| !quad.is_solid() && !quad.is_color())
+            .copied()
+            .collect()
     };
-    let entity = app.world_mut().spawn((terminal, config)).id();
-    for _ in 0..6 {
-        app.update();
-    }
-    let scene = queued(app.world(), entity).unwrap();
-    let pieces: Vec<_> = (scene.instances.iter())
-        .filter(|quad| !quad.is_solid() && !quad.is_color())
-        .collect();
     let luminance = |(r, g, b)| luminance(Color::srgb_u8(r, g, b));
-    let [left, right] = pieces[..] else {
-        panic!("one piece per background: {}", pieces.len());
+    let [left, right] = pieces(backgrounds)[..] else {
+        panic!("one piece per background");
     };
     assert_eq!(left.rect()[2], right.rect()[0], "the pieces abut");
     assert!(left.rect()[0] < left.rect()[2] && right.rect()[0] < right.rect()[2]);
     for (piece, background) in [left, right].into_iter().zip(backgrounds) {
         assert!((piece.background() - luminance(background)).abs() < 1e-6);
+    }
+    // Over one background the glyph is a single quad; the pieces cover its
+    // box and its texels, each the part of them on its side of the seam.
+    let [whole] = pieces([backgrounds[0]; 2])[..] else {
+        panic!("one piece over one background");
+    };
+    let ([x0, top, x1, bottom], [u0, v0, u1, v1]) = (whole.rect(), whole.uv());
+    assert_eq!([left.rect()[0], right.rect()[2]], [x0, x1]);
+    assert_eq!([left.uv()[0], right.uv()[2]], [u0, u1]);
+    for piece in [left, right] {
+        assert_eq!([piece.rect()[1], piece.rect()[3]], [top, bottom]);
+        assert_eq!([piece.uv()[1], piece.uv()[3]], [v0, v1]);
+    }
+    let seam = u0 + (u1 - u0) * (left.rect()[2] - x0) / (x1 - x0);
+    assert!(u0 < seam && seam < u1, "{seam} in {u0}..{u1}");
+    for u in [left.uv()[2], right.uv()[0]] {
+        assert!((u - seam).abs() < 1e-6, "{u} at the seam {seam}");
     }
 }
 

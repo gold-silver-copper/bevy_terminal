@@ -365,43 +365,68 @@ fn corner_blocks_and_diagonals_point_their_own_way() {
 fn fades_are_opaque_where_they_connect_and_reverse_each_other() {
     for (width, height, thickness) in [(8, 16, 1), (13, 25, 2), (9, 1, 1), (1, 7, 1), (1, 1, 1)] {
         let metrics = metrics(width, height, thickness);
-        // The alphas along the line, from the top or left.
-        let profile = |codepoint, vertical| -> Vec<u8> {
+        // The alphas along each line across the cell, from the top or left.
+        let profiles = |codepoint, vertical| -> Vec<Vec<u8>> {
             let cell = cell_alpha(codepoint, metrics);
             let (length, across) = if vertical {
                 (height, width)
             } else {
                 (width, height)
             };
-            let side = across.saturating_sub(thickness) / 2;
-            let at = |along| {
-                if vertical {
-                    (side, along)
-                } else {
-                    (along, side)
-                }
+            let line = |offset| -> Vec<u8> {
+                let at = |along| {
+                    if vertical {
+                        (offset, along)
+                    } else {
+                        (along, offset)
+                    }
+                };
+                (0..length)
+                    .map(at)
+                    .map(|(x, y)| cell[(y * width + x) as usize])
+                    .collect()
             };
-            (0..length)
-                .map(at)
-                .map(|(x, y)| cell[(y * width + x) as usize])
-                .collect()
+            (0..across).map(line).collect()
         };
         // Towards the top and the bottom, then the left and the right.
         for (start, end, vertical) in [(0xf5d5, 0xf5d4, true), (0xf5d3, 0xf5d2, false)] {
-            let fading = profile(start, vertical);
+            let lines = profiles(start, vertical);
+            let side = (lines.len() as u32).saturating_sub(thickness) / 2;
+            let band = side as usize..(side + thickness) as usize;
+            let fading = lines[band.start].clone();
             let label = format!("U+{start:04X} at {width}x{height}: {fading:?}");
-            assert!(fading.windows(2).all(|pair| pair[0] <= pair[1]), "{label}");
+            // An even ramp from transparent to opaque where it connects.
+            let steps = fading.len().saturating_sub(1);
+            for (along, &alpha) in fading.iter().enumerate() {
+                let even = if steps == 0 {
+                    255.0
+                } else {
+                    255.0 * along as f64 / steps as f64
+                };
+                assert!(
+                    (f64::from(alpha) - even).abs() <= 1.0,
+                    "{along}: {alpha} vs {even}: {label}"
+                );
+            }
             assert_eq!(
                 fading.last(),
                 Some(&255),
                 "opaque where it connects: {label}"
             );
-            if fading.len() > 1 {
+            if steps > 0 {
                 assert_eq!(fading[0], 0, "{label}");
             }
-            let mut reversed = profile(end, vertical);
-            reversed.reverse();
-            assert_eq!(fading, reversed, "{label}");
+            // The whole stroke width carries it, and nothing beside it.
+            for (offset, line) in lines.iter().enumerate() {
+                if band.contains(&offset) {
+                    assert_eq!(line, &fading, "line {offset}: {label}");
+                } else {
+                    assert!(line.iter().all(|&alpha| alpha == 0), "{offset}: {label}");
+                }
+            }
+            let mut reversed = profiles(end, vertical);
+            reversed.iter_mut().for_each(|line| line.reverse());
+            assert_eq!(lines, reversed, "{label}");
         }
     }
 }
@@ -475,4 +500,21 @@ fn branch_glyphs_draw_their_own_lines_and_arcs() {
         assert_eq!(corners, marks & 15, "{label}");
         assert_eq!(edges, expected, "{label}");
     }
+    // Pixels cannot tell the order marks are painted in: the recipes paint
+    // the line after the arc in some glyphs and before it in others.
+    for (codepoint, order) in [
+        (0xf5e0, ["BottomLeft", "Horizontal"]),
+        (0xf5e1, ["BottomRight", "Horizontal"]),
+        (0xf5e3, ["TopLeft", "Horizontal"]),
+        (0xf5e4, ["TopRight", "Horizontal"]),
+        (0xf5da, ["Vertical", "TopRight"]),
+        (0xf5de, ["Vertical", "BottomLeft"]),
+    ] {
+        draw(codepoint, metrics);
+        let painted = shapes::BRANCH_MARKS.take();
+        assert_eq!(painted, order, "U+{codepoint:04X}");
+    }
+    draw(0xf5e8, metrics);
+    let painted = shapes::BRANCH_MARKS.take();
+    assert_eq!(painted, ["Horizontal", "BottomLeft", "TopLeft"]);
 }

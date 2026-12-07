@@ -358,6 +358,8 @@ pub(super) fn branch(codepoint: u32, canvas: &mut Canvas, metrics: Metrics) {
             return branch_node(metrics, canvas, edges, index.is_multiple_of(2));
         }
     };
+    #[cfg(test)]
+    BRANCH_MARKS.set(marks.iter().map(Mark::name).collect());
     for mark in marks {
         match *mark {
             H => lines(metrics, canvas, [N, L, N, L]),
@@ -374,6 +376,25 @@ enum Mark {
     Horizontal,
     Vertical,
     Arc(Corner),
+}
+
+#[cfg(test)]
+impl Mark {
+    fn name(&self) -> String {
+        match self {
+            Self::Horizontal => "Horizontal".into(),
+            Self::Vertical => "Vertical".into(),
+            Self::Arc(corner) => format!("{corner:?}"),
+        }
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// The marks of the branch glyph last drawn on this thread, in painting
+    /// order.
+    pub(super) static BRANCH_MARKS: std::cell::RefCell<Vec<String>> =
+        const { std::cell::RefCell::new(Vec::new()) };
 }
 
 /// A circle, filled or outlined, with lines to the edges set in `edges`
