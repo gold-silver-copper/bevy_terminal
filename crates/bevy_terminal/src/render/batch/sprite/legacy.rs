@@ -611,62 +611,49 @@ fn separated_sextants(codepoint: u32, canvas: &mut Canvas, metrics: Metrics) {
 fn circle_piece(
     canvas: &mut Canvas,
     metrics: Metrics,
-    (x, y, w, h): (f64, f64, f64, f64),
+    piece: (f64, f64, f64, f64),
     corner: Corner,
 ) {
+    canvas.clip_to_cell();
+    let [p0, p1, p2, p3] = ellipse_piece(metrics, piece, corner);
+    let mut path = Path::default();
+    path.move_to(p0.x, p0.y)
+        .curve_to(p1.x, p1.y, p2.x, p2.y, p3.x, p3.y);
+    let thick = f64::from(metrics.box_thickness);
+    canvas.stroke_path(&path, thick, Shade::On);
+}
+
+/// The cubic of [`circle_piece`] in cell pixels: from the top center down
+/// to the side for a top corner, from the side down to the bottom center
+/// for a bottom one.
+pub(super) fn ellipse_piece(
+    metrics: Metrics,
+    (x, y, w, h): (f64, f64, f64, f64),
+    corner: Corner,
+) -> [DVec2; 4] {
     let (width, height) = (
         f64::from(metrics.cell_width),
         f64::from(metrics.cell_height),
     );
     let (wdth, hght) = (width * w, height * h);
-    let (xp, yp) = (width * x, height * y);
-    canvas.clip_to_cell();
     let c = (std::f64::consts::SQRT_2 - 1.0) * 4.0 / 3.0;
     let (cw, ch) = (c * wdth, c * hght);
-    let thick = f64::from(metrics.box_thickness);
-    let ht = thick * 0.5;
-    let mut path = Path::default();
-    match corner {
-        Corner::TopLeft => {
-            path.move_to(wdth - xp, ht - yp).curve_to(
-                wdth - cw - xp,
-                ht - yp,
-                ht - xp,
-                hght - ch - yp,
-                ht - xp,
-                hght - yp,
-            );
+    let ht = f64::from(metrics.box_thickness) * 0.5;
+    // The x of the side the quarter reaches, and of its shoulder control.
+    let (side, shoulder) = match corner {
+        Corner::TopLeft | Corner::BottomLeft => (ht, wdth - cw),
+        Corner::TopRight | Corner::BottomRight => (wdth * 2.0 - ht, wdth + cw),
+    };
+    let points = match corner {
+        Corner::TopLeft | Corner::TopRight => {
+            [(wdth, ht), (shoulder, ht), (side, hght - ch), (side, hght)]
         }
-        Corner::TopRight => {
-            path.move_to(wdth - xp, ht - yp).curve_to(
-                wdth + cw - xp,
-                ht - yp,
-                wdth * 2.0 - ht - xp,
-                hght - ch - yp,
-                wdth * 2.0 - ht - xp,
-                hght - yp,
-            );
-        }
-        Corner::BottomLeft => {
-            path.move_to(ht - xp, hght - yp).curve_to(
-                ht - xp,
-                hght + ch - yp,
-                wdth - cw - xp,
-                hght * 2.0 - ht - yp,
-                wdth - xp,
-                hght * 2.0 - ht - yp,
-            );
-        }
-        Corner::BottomRight => {
-            path.move_to(wdth * 2.0 - ht - xp, hght - yp).curve_to(
-                wdth * 2.0 - ht - xp,
-                hght + ch - yp,
-                wdth + cw - xp,
-                hght * 2.0 - ht - yp,
-                wdth - xp,
-                hght * 2.0 - ht - yp,
-            );
-        }
-    }
-    canvas.stroke_path(&path, thick, Shade::On);
+        Corner::BottomLeft | Corner::BottomRight => [
+            (side, hght),
+            (side, hght + ch),
+            (shoulder, hght * 2.0 - ht),
+            (wdth, hght * 2.0 - ht),
+        ],
+    };
+    points.map(|(px, py)| DVec2::new(px - width * x, py - height * y))
 }
