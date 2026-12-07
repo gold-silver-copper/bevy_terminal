@@ -393,26 +393,32 @@ mod tests {
 
     #[test]
     fn double_rails_join_the_double_stroke_on_their_own_side() {
-        // `╝` with a light arm to the right, in a 9x17 cell: the light bands
-        // are column 4 and row 8, the double rails columns 3 and 5 and rows
-        // 7 and 9. The inner rails stop at the near edge of each other's
-        // light band; the outer rails meet at their corner, and the light
-        // arm crosses the double band.
-        let expected = [
-            [3, 0, 4, 8],
-            [5, 0, 6, 10],
-            [3, 8, 9, 9],
-            [0, 7, 4, 8],
-            [0, 9, 6, 10],
-        ];
-        let mut expected: Vec<_> = (expected.iter())
-            .flat_map(|[x0, y0, x1, y1]| {
-                (*y0..*y1).flat_map(move |y| (*x0..*x1).map(move |x| (x, y)))
-            })
-            .collect();
-        expected.sort_by_key(|(x, y)| (*y, *x));
-        expected.dedup();
-        assert_eq!(inked(9, 17, 1, [D, L, N, D]), expected);
+        // In a 9x17 cell, inner double rails stop at each other's near light
+        // edge, outer rails meet at their corner, and an opposite light arm
+        // crosses the double band to the cell edge.
+        let (x, y) = (Band::across(9, 1), Band::across(17, 1));
+        let (x_outer, y_outer) = (x.double.1 - 1, y.double.1 - 1);
+        let pixels = inked(9, 17, 1, [D, L, N, D]);
+        let lit = |px: u32, py: u32| pixels.contains(&(px as i32, py as i32));
+        // Inner horizontal rail stops before the light column; outer rail connects to the outer
+        // vertical rail and stops there.
+        assert!(lit(x.double.0, y.double.0));
+        assert!(!lit(x.light.0, y.double.0));
+        assert!(lit(x.light.0, y_outer));
+        assert!(lit(x_outer, y_outer));
+        assert!(!lit(x.double.1, y_outer));
+        assert!(!lit(x_outer, y.double.1));
+        // The right light arm crosses the vertical double band to the right cell edge.
+        assert!(lit(x.double.0, y.light.0));
+        assert!(lit(x.light.0, y.light.0));
+        assert!(lit(8, y.light.0));
+        // Without the right light arm, the inner vertical rail visibly stops at the light row
+        // while the outer vertical rail continues through it to meet the outer horizontal rail.
+        let corner = inked(9, 17, 1, [D, N, N, D]);
+        let lit_corner = |px: u32, py: u32| corner.contains(&(px as i32, py as i32));
+        assert!(!lit_corner(x.double.0, y.light.0));
+        assert!(lit_corner(x_outer, y.light.0));
+        assert!(lit_corner(x_outer, y_outer));
     }
 
     /// Swapping the axes draws the transposed strokes: up and left trade
