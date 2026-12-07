@@ -316,17 +316,20 @@ fn printable(symbol: &str) -> Cow<'_, str> {
     let symbol: String = symbol.chars().flat_map(seven_bit).flatten().collect();
     let mut parts = symbol.split('\x1b');
     let mut shown = String::from(parts.next().unwrap_or_default());
-    let mut in_string = false;
+    // The introducer of the string being skipped, if any.
+    let mut string = None;
     for part in parts {
         let mut rest = part.chars();
         let first = rest.next();
-        // A string (OSC, DCS, SOS, PM, APC) runs to its BEL or its ST,
-        // through any other sequence inside it.
-        in_string = (in_string && first != Some('\\'))
-            || matches!(first, Some(']' | 'P' | 'X' | '^' | '_'));
-        if in_string {
-            if let Some((_, text)) = part.split_once('\x07') {
-                in_string = false;
+        // A string (OSC, DCS, SOS, PM, APC) runs to its ST, through any other
+        // sequence inside it, and an OSC also to its BEL.
+        string = match string {
+            Some(introducer) if first != Some('\\') => Some(introducer),
+            _ => first.filter(|c| matches!(c, ']' | 'P' | 'X' | '^' | '_')),
+        };
+        if let Some(introducer) = string {
+            if let Some((_, text)) = part.split_once('\x07').filter(|_| introducer == ']') {
+                string = None;
                 shown.push_str(text);
             }
         } else if first == Some('[') {
@@ -577,6 +580,16 @@ mod tests {
             "cf"
         );
         assert_eq!(translate_cell(&Cell::new("\x07")).symbol(), "");
+        // BEL ends only an OSC; any string ends at ST, in either form, and an
+        // introducer inside a string does not change which string it is.
+        for (osc, other) in [
+            ("\x1b]a\x07b\x1b\\c", "\x1bPa\x07b\x1b\\c"),
+            ("\u{9d}a\x07b\u{9c}c", "\u{90}a\x07b\u{9c}c"),
+            ("\x1b]a\x1bPa\x07b\x1b\\c", "\x1b_a\x1b]a\x07b\x1b\\c"),
+        ] {
+            assert_eq!(printable(osc), "bc", "{osc:?}");
+            assert_eq!(printable(other), "c", "{other:?}");
+        }
         assert!(matches!(printable("e\u{301}"), Cow::Borrowed(_)));
     }
 
