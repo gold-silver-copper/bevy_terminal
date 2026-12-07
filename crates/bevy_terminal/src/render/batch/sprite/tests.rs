@@ -413,3 +413,66 @@ fn sprites_without_a_line_thickness_draw_nothing() {
         assert!(draw(codepoint, metrics(8, 16, 0)).is_none());
     }
 }
+
+#[test]
+fn branch_glyphs_draw_their_own_lines_and_arcs() {
+    // A 12x24 cell's light center lines are column 5 and row 11. Off them,
+    // only the quadrants of a glyph's arcs hold ink; the edges it reaches
+    // are those of its lines and arcs.
+    let metrics = metrics(12, 24, 1);
+    let (tl, tr, bl, br) = (1, 2, 4, 8);
+    let (across, down) = (16, 32);
+    for (codepoint, marks) in [
+        (0xf5d0, across),
+        (0xf5d1, down),
+        (0xf5d6, br),
+        (0xf5d7, bl),
+        (0xf5d8, tr),
+        (0xf5d9, tl),
+        (0xf5da, down | tr),
+        (0xf5db, down | br),
+        (0xf5dc, tr | br),
+        (0xf5dd, down | tl),
+        (0xf5de, down | bl),
+        (0xf5df, tl | bl),
+        (0xf5e0, across | bl),
+        (0xf5e1, across | br),
+        (0xf5e2, bl | br),
+        (0xf5e3, across | tl),
+        (0xf5e4, across | tr),
+        (0xf5e5, tl | tr),
+        (0xf5e6, down | tl | tr),
+        (0xf5e7, down | bl | br),
+        (0xf5e8, across | tl | bl),
+        (0xf5e9, across | tr | br),
+        (0xf5ea, down | tl | br),
+        (0xf5eb, down | tr | bl),
+        (0xf5ec, across | tl | br),
+        (0xf5ed, across | tr | bl),
+    ] {
+        let cell = cell_alpha(codepoint, metrics);
+        let inked = |x: usize, y: usize| cell[y * 12 + x] > 0;
+        let mut corners = 0;
+        for (x, y) in (0..24).flat_map(|y| (0..12).map(move |x| (x, y))) {
+            if inked(x, y) && x != 5 && y != 11 {
+                corners |= match (x < 5, y < 11) {
+                    (true, true) => tl,
+                    (false, true) => tr,
+                    (true, false) => bl,
+                    (false, false) => br,
+                };
+            }
+        }
+        let edges = [inked(5, 0), inked(11, 11), inked(5, 23), inked(0, 11)];
+        let has = |mark| marks & mark != 0;
+        let expected = [
+            has(down) || has(tl) || has(tr),
+            has(across) || has(tr) || has(br),
+            has(down) || has(bl) || has(br),
+            has(across) || has(tl) || has(bl),
+        ];
+        let label = format!("U+{codepoint:04X}");
+        assert_eq!(corners, marks & 15, "{label}");
+        assert_eq!(edges, expected, "{label}");
+    }
+}

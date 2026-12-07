@@ -315,102 +315,65 @@ pub(super) fn powerline(codepoint: u32, canvas: &mut Canvas, metrics: Metrics) {
 /// Branch drawing, U+F5D0–F60D (git graph lines, arcs and nodes).
 pub(super) fn branch(codepoint: u32, canvas: &mut Canvas, metrics: Metrics) {
     use Corner::{BottomLeft as BL, BottomRight as BR, TopLeft as TL, TopRight as TR};
+    use Mark::{Arc, Horizontal as H, Vertical as V};
     use Style::{Light as L, None as N};
-    let horizontal = |canvas: &mut Canvas| lines(metrics, canvas, [N, L, N, L]);
-    let vertical = |canvas: &mut Canvas| lines(metrics, canvas, [L, N, L, N]);
-    let arcs = |canvas: &mut Canvas, corners: &[Corner]| {
-        for corner in corners {
-            arc(metrics, canvas, *corner);
-        }
-    };
-    match codepoint {
-        0xf5d0 => horizontal(canvas),
-        0xf5d1 => vertical(canvas),
-        0xf5d2 => fading_line(metrics, canvas, Edge::Right),
-        0xf5d3 => fading_line(metrics, canvas, Edge::Left),
-        0xf5d4 => fading_line(metrics, canvas, Edge::Bottom),
-        0xf5d5 => fading_line(metrics, canvas, Edge::Top),
-        0xf5d6 => arcs(canvas, &[BR]),
-        0xf5d7 => arcs(canvas, &[BL]),
-        0xf5d8 => arcs(canvas, &[TR]),
-        0xf5d9 => arcs(canvas, &[TL]),
-        0xf5da => {
-            vertical(canvas);
-            arcs(canvas, &[TR]);
-        }
-        0xf5db => {
-            vertical(canvas);
-            arcs(canvas, &[BR]);
-        }
-        0xf5dc => arcs(canvas, &[TR, BR]),
-        0xf5dd => {
-            vertical(canvas);
-            arcs(canvas, &[TL]);
-        }
-        0xf5de => {
-            vertical(canvas);
-            arcs(canvas, &[BL]);
-        }
-        0xf5df => arcs(canvas, &[TL, BL]),
-        0xf5e0 => {
-            arcs(canvas, &[BL]);
-            horizontal(canvas);
-        }
-        0xf5e1 => {
-            arcs(canvas, &[BR]);
-            horizontal(canvas);
-        }
-        0xf5e2 => arcs(canvas, &[BR, BL]),
-        0xf5e3 => {
-            arcs(canvas, &[TL]);
-            horizontal(canvas);
-        }
-        0xf5e4 => {
-            arcs(canvas, &[TR]);
-            horizontal(canvas);
-        }
-        0xf5e5 => arcs(canvas, &[TR, TL]),
-        0xf5e6 => {
-            vertical(canvas);
-            arcs(canvas, &[TL, TR]);
-        }
-        0xf5e7 => {
-            vertical(canvas);
-            arcs(canvas, &[BL, BR]);
-        }
-        0xf5e8 => {
-            horizontal(canvas);
-            arcs(canvas, &[BL, TL]);
-        }
-        0xf5e9 => {
-            horizontal(canvas);
-            arcs(canvas, &[TR, BR]);
-        }
-        0xf5ea => {
-            vertical(canvas);
-            arcs(canvas, &[TL, BR]);
-        }
-        0xf5eb => {
-            vertical(canvas);
-            arcs(canvas, &[TR, BL]);
-        }
-        0xf5ec => {
-            horizontal(canvas);
-            arcs(canvas, &[TL, BR]);
-        }
-        0xf5ed => {
-            horizontal(canvas);
-            arcs(canvas, &[TR, BL]);
-        }
+    // Lines and arcs, painted in this order.
+    let marks: &[Mark] = match codepoint {
+        0xf5d0 => &[H],
+        0xf5d1 => &[V],
+        0xf5d2 => return fading_line(metrics, canvas, Edge::Right),
+        0xf5d3 => return fading_line(metrics, canvas, Edge::Left),
+        0xf5d4 => return fading_line(metrics, canvas, Edge::Bottom),
+        0xf5d5 => return fading_line(metrics, canvas, Edge::Top),
+        0xf5d6 => &[Arc(BR)],
+        0xf5d7 => &[Arc(BL)],
+        0xf5d8 => &[Arc(TR)],
+        0xf5d9 => &[Arc(TL)],
+        0xf5da => &[V, Arc(TR)],
+        0xf5db => &[V, Arc(BR)],
+        0xf5dc => &[Arc(TR), Arc(BR)],
+        0xf5dd => &[V, Arc(TL)],
+        0xf5de => &[V, Arc(BL)],
+        0xf5df => &[Arc(TL), Arc(BL)],
+        0xf5e0 => &[Arc(BL), H],
+        0xf5e1 => &[Arc(BR), H],
+        0xf5e2 => &[Arc(BR), Arc(BL)],
+        0xf5e3 => &[Arc(TL), H],
+        0xf5e4 => &[Arc(TR), H],
+        0xf5e5 => &[Arc(TR), Arc(TL)],
+        0xf5e6 => &[V, Arc(TL), Arc(TR)],
+        0xf5e7 => &[V, Arc(BL), Arc(BR)],
+        0xf5e8 => &[H, Arc(BL), Arc(TL)],
+        0xf5e9 => &[H, Arc(TR), Arc(BR)],
+        0xf5ea => &[V, Arc(TL), Arc(BR)],
+        0xf5eb => &[V, Arc(TR), Arc(BL)],
+        0xf5ec => &[H, Arc(TL), Arc(BR)],
+        0xf5ed => &[H, Arc(TR), Arc(BL)],
         // Nodes U+F5EE–F60D: filled on even codepoints, with lines to the
         // edges (bits up, right, down, left from the lowest) of each pair.
         _ => {
             const EDGES: [u32; 16] = [0, 2, 8, 10, 4, 1, 5, 6, 12, 3, 9, 7, 13, 14, 11, 15];
             let index = codepoint.saturating_sub(0xf5ee);
             let edges = EDGES.get((index / 2) as usize).copied().unwrap_or(0);
-            branch_node(metrics, canvas, edges, index.is_multiple_of(2));
+            return branch_node(metrics, canvas, edges, index.is_multiple_of(2));
+        }
+    };
+    for mark in marks {
+        match *mark {
+            H => lines(metrics, canvas, [N, L, N, L]),
+            V => lines(metrics, canvas, [L, N, L, N]),
+            Arc(corner) => arc(metrics, canvas, corner),
         }
     }
+}
+
+/// A stroke of a branch glyph: a light line across or down the cell
+/// through its center, or a light arc joining two of its edges.
+#[derive(Clone, Copy)]
+enum Mark {
+    Horizontal,
+    Vertical,
+    Arc(Corner),
 }
 
 /// A circle, filled or outlined, with lines to the edges set in `edges`
