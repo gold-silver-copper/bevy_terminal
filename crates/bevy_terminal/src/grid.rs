@@ -36,13 +36,13 @@ use crate::scene::{CellPosition, GridSize, TerminalCell};
 /// grid.set_cell((1, 0), &TerminalCell::wide("界", 2));
 /// assert_eq!(grid.row_text(0), "A界 ");
 /// ```
-#[derive(Debug, Component)]
+#[derive(Clone, Debug, Component)]
 #[require(TerminalRenderConfig)]
 pub struct TerminalGrid {
     /// Unique to this grid, and new for each clone, so a reader can tell a
     /// replaced grid from an edited one: revisions only order one grid's
     /// changes.
-    identity: u64,
+    identity: Identity,
     size: GridSize,
     cells: Vec<TerminalCell>,
     cursor_position: CellPosition,
@@ -237,10 +237,7 @@ impl TerminalGrid {
         let mut changed = false;
         for index in index(start.into())..=index(end.into()) {
             let position = CellPosition::new((index % width) as u16, (index / width) as u16);
-            if self.write(position, &TerminalCell::EMPTY) {
-                self.touch_row(position.y);
-                changed = true;
-            }
+            changed |= self.set_cell(position, &TerminalCell::EMPTY);
         }
         changed
     }
@@ -289,7 +286,7 @@ impl TerminalGrid {
 
     /// Identifies this grid among all others, clones included.
     pub(crate) const fn identity(&self) -> u64 {
-        self.identity
+        self.identity.0
     }
 
     /// The rows changed since `revision`, in ascending order.
@@ -429,22 +426,18 @@ impl TerminalGrid {
     }
 }
 
-fn next_identity() -> u64 {
+/// A grid's identity: every grid, and every clone of one, gets a new one.
+#[derive(Debug)]
+struct Identity(u64);
+
+fn next_identity() -> Identity {
     static NEXT: AtomicU64 = AtomicU64::new(0);
-    NEXT.fetch_add(1, Ordering::Relaxed)
+    Identity(NEXT.fetch_add(1, Ordering::Relaxed))
 }
 
-impl Clone for TerminalGrid {
+impl Clone for Identity {
     fn clone(&self) -> Self {
-        Self {
-            identity: next_identity(),
-            size: self.size,
-            cells: self.cells.clone(),
-            cursor_position: self.cursor_position,
-            cursor_visible: self.cursor_visible,
-            revision: self.revision,
-            row_revisions: self.row_revisions.clone(),
-        }
+        next_identity()
     }
 }
 
@@ -498,6 +491,11 @@ mod tests {
         let now = grid.revision();
         grid.resize((2, 2));
         assert_eq!(changed_since(&grid, now).0, [0, 1]);
+        // Clearing changes only the rows it actually resets.
+        grid.set_cell((1, 1), &TerminalCell::new("Z"));
+        let now = grid.revision();
+        assert!(grid.clear());
+        assert_eq!(changed_since(&grid, now).0, [1]);
     }
 
     #[test]
