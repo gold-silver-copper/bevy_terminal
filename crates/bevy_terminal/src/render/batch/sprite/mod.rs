@@ -17,6 +17,7 @@ mod canvas;
 mod legacy;
 mod shapes;
 
+use bevy::math::DVec2;
 pub(crate) use canvas::Sprite;
 use canvas::{Canvas, Shade};
 pub(crate) use shapes::solid_block;
@@ -28,6 +29,26 @@ pub(crate) struct Metrics {
     pub(crate) cell_height: u32,
     /// Ghostty's `box_thickness`: the font's underline thickness, rounded up.
     pub(crate) box_thickness: u32,
+}
+
+impl Metrics {
+    fn size(self) -> (f64, f64) {
+        (f64::from(self.cell_width), f64::from(self.cell_height))
+    }
+
+    /// The snapped light-line center and the largest radius inside the cell.
+    fn line_circle(self) -> (DVec2, f64) {
+        let (w, h) = self.size();
+        let t = self.box_thickness;
+        // Oversized light bands start at zero; intersect them with the cell.
+        let center =
+            |side: u32| f64::from(side.saturating_sub(t) / 2) + f64::from(t.min(side)) / 2.0;
+        let (cx, cy) = (center(self.cell_width), center(self.cell_height));
+        (
+            DVec2::new(cx, cy),
+            cx.min(cy).min(w - cx).min(h - cy).max(0.0),
+        )
+    }
 }
 
 /// A fraction of the cell, with Ghostty's rounding: a minimum edge rounds the

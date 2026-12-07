@@ -586,3 +586,92 @@ fn branch_glyphs_draw_their_own_lines_and_arcs() {
     let painted = shapes::BRANCH_MARKS.take();
     assert_eq!(painted, ["Horizontal", "BottomLeft", "TopLeft"]);
 }
+
+#[test]
+fn arc_centerlines_join_without_reversing() {
+    use Corner::{BottomLeft, BottomRight, TopLeft, TopRight};
+    for (w, h, t) in [(8, 16, 1), (16, 8, 1), (11, 21, 2), (1, 5, 3)] {
+        let m = metrics(w, h, t);
+        let (center, radius) = m.line_circle();
+        assert!(radius >= 0.0);
+        let size = DVec2::new(f64::from(w), f64::from(h));
+        let band_center = |side: u32| {
+            let start = side.saturating_sub(t) / 2;
+            f64::from(start + (start + t).min(side)) / 2.0
+        };
+        assert_eq!(center, DVec2::new(band_center(w), band_center(h)));
+        for (corner, right, bottom) in [
+            (TopLeft, false, false),
+            (TopRight, true, false),
+            (BottomLeft, false, true),
+            (BottomRight, true, true),
+        ] {
+            let points = box_drawing::arc_points(m, corner);
+            let [start, a, c1, c2, b, end] = points;
+            assert!(
+                points
+                    .iter()
+                    .all(|p| p.cmpge(DVec2::ZERO).all() && p.cmple(size).all()),
+                "{m:?} {corner:?}"
+            );
+            assert_eq!(
+                start,
+                DVec2::new(center.x, if bottom { size.y } else { 0.0 })
+            );
+            assert_eq!(end, DVec2::new(if right { size.x } else { 0.0 }, center.y));
+            assert_eq!(a.x, start.x);
+            assert_eq!(c1.x, a.x);
+            assert_eq!(b.y, end.y);
+            assert_eq!(c2.y, b.y);
+            assert_eq!(a.distance(center), radius);
+            assert_eq!(b.distance(center), radius);
+            assert!((a - start).dot(c1 - a) >= 0.0);
+            assert!((end - b).dot(b - c2) >= 0.0);
+        }
+    }
+}
+
+#[test]
+fn branch_node_pairs_reach_their_edges_with_rounded_arms() {
+    for m in [metrics(13, 27, 3), metrics(28, 14, 2)] {
+        let (center, r) = m.line_circle();
+        let t = m.box_thickness as i32;
+        let (w, h) = (m.cell_width as i32, m.cell_height as i32);
+        let (x, y) = ((w - t) / 2, (h - t) / 2);
+        let near = |c: f64| (c - r + f64::from(t) / 2.0).ceil() as i32;
+        let far = |c: f64| (c + r - f64::from(t) / 2.0).floor() as i32;
+        let arms = [
+            [x, 0, x + t, near(center.y)],
+            [far(center.x), y, w, y + t],
+            [x, far(center.y), x + t, h],
+            [0, y, near(center.x), y + t],
+        ];
+        assert_eq!(
+            shapes::node_arms(m, center, r),
+            arms,
+            "rounded arm bounds at {m:?}"
+        );
+        for (pair, edges) in [
+            "", "r", "l", "rl", "d", "u", "ud", "rd", "dl", "ur", "ul", "urd", "udl", "rdl", "url",
+            "urdl",
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            for outlined in [false, true] {
+                let mut expected = Canvas::new(m.cell_width, m.cell_height);
+                for (edge, [x0, y0, x1, y1]) in ['u', 'r', 'd', 'l'].into_iter().zip(arms) {
+                    if edges.contains(edge) {
+                        expected.box_(x0, y0, x1, y1, Shade::On);
+                    }
+                }
+                expected.circle(center, r, outlined.then_some(f64::from(t)));
+                let codepoint = 0xf5ee + 2 * pair as u32 + u32::from(outlined);
+                assert!(
+                    draw(codepoint, m) == expected.finish(),
+                    "node {edges:?}, outlined={outlined}, {m:?}"
+                );
+            }
+        }
+    }
+}

@@ -115,10 +115,7 @@ pub(super) fn block_element(codepoint: u32, canvas: &mut Canvas, metrics: Metric
 
 /// The corners of the right triangle filling `corner` of the cell.
 fn corner_triangle(metrics: Metrics, corner: Corner) -> [DVec2; 3] {
-    let (w, h) = (
-        f64::from(metrics.cell_width),
-        f64::from(metrics.cell_height),
-    );
+    let (w, h) = metrics.size();
     let point = DVec2::new;
     match corner {
         Corner::TopLeft => [point(0.0, 0.0), point(0.0, h), point(w, 0.0)],
@@ -232,10 +229,7 @@ pub(super) fn braille(codepoint: u32, canvas: &mut Canvas, metrics: Metrics) {
 
 /// The geometric Powerline glyphs, U+E0B0–E0BF, E0D2 and E0D4.
 pub(super) fn powerline(codepoint: u32, canvas: &mut Canvas, metrics: Metrics) {
-    let (w, h) = (
-        f64::from(metrics.cell_width),
-        f64::from(metrics.cell_height),
-    );
+    let (w, h) = metrics.size();
     let point = DVec2::new;
     let thin = f64::from(metrics.box_thickness);
     // Coefficient approximating a circular arc with a cubic curve.
@@ -401,59 +395,33 @@ thread_local! {
 /// (bits up, right, down, left from the lowest), centered on the
 /// box-drawing lines.
 fn branch_node(metrics: Metrics, canvas: &mut Canvas, edges: u32, filled: bool) {
-    let [up, right, down, left] = std::array::from_fn(|bit| edges & (1 << bit) != 0);
-    let thick_px = metrics.box_thickness;
-    let (width, height) = (
-        f64::from(metrics.cell_width),
-        f64::from(metrics.cell_height),
+    let (center, r) = metrics.line_circle();
+    let arms = node_arms(metrics, center, r);
+    for (bit, [x0, y0, x1, y1]) in arms.into_iter().enumerate() {
+        if edges & (1 << bit) != 0 {
+            canvas.box_(x0, y0, x1, y1, Shade::On);
+        }
+    }
+    canvas.circle(
+        center,
+        r,
+        (!filled).then_some(f64::from(metrics.box_thickness)),
     );
-    let thick = f64::from(thick_px);
-    let h_top = metrics.cell_height.saturating_sub(thick_px) / 2;
-    let h_bottom = h_top + thick_px;
-    let v_left = metrics.cell_width.saturating_sub(thick_px) / 2;
-    let v_right = v_left + thick_px;
-    let cx = f64::from(v_left) + thick / 2.0;
-    let cy = f64::from(h_top) + thick / 2.0;
-    let r = cx.min(cy).min(width - cx).min(height - cy);
-    if up {
-        canvas.box_(
-            v_left as i32,
-            0,
-            v_right as i32,
-            (cy - r + thick / 2.0).ceil() as i32,
-            Shade::On,
-        );
-    }
-    if right {
-        let x = (cx + r - thick / 2.0).floor() as i32;
-        canvas.box_(
-            x,
-            h_top as i32,
-            metrics.cell_width as i32,
-            h_bottom as i32,
-            Shade::On,
-        );
-    }
-    if down {
-        let y = (cy + r - thick / 2.0).floor() as i32;
-        canvas.box_(
-            v_left as i32,
-            y,
-            v_right as i32,
-            metrics.cell_height as i32,
-            Shade::On,
-        );
-    }
-    if left {
-        canvas.box_(
-            0,
-            h_top as i32,
-            (cx - r + thick / 2.0).ceil() as i32,
-            h_bottom as i32,
-            Shade::On,
-        );
-    }
-    canvas.circle(DVec2::new(cx, cy), r, (!filled).then_some(thick));
+}
+
+pub(super) fn node_arms(metrics: Metrics, center: DVec2, r: f64) -> [[i32; 4]; 4] {
+    let t = metrics.box_thickness;
+    let (w, h) = (metrics.cell_width, metrics.cell_height);
+    let (v0, h0) = (w.saturating_sub(t) / 2, h.saturating_sub(t) / 2);
+    let (v1, h1) = ((v0 + t) as i32, (h0 + t) as i32);
+    let (v0, h0) = (v0 as i32, h0 as i32);
+    let reach = r - f64::from(t) / 2.0;
+    [
+        [v0, 0, v1, (center.y - reach).ceil() as i32],
+        [(center.x + reach).floor() as i32, h0, w as i32, h1],
+        [v0, (center.y + reach).floor() as i32, v1, h as i32],
+        [0, h0, (center.x - reach).ceil() as i32, h1],
+    ]
 }
 
 /// A light line along the cell from the edge opposite `to`, where it meets

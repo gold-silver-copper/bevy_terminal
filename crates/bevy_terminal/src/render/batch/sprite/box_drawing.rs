@@ -257,10 +257,7 @@ impl Band {
 /// corner when `rising`, otherwise `╲` from the upper left to the lower
 /// right; both overshoot the cell along their own slope.
 pub(super) fn diagonal(metrics: Metrics, canvas: &mut Canvas, rising: bool) {
-    let (width, height) = (
-        f64::from(metrics.cell_width),
-        f64::from(metrics.cell_height),
-    );
+    let (width, height) = metrics.size();
     let slope = DVec2::new((width / height).min(1.0), (height / width).min(1.0)) * 0.5;
     let (top, bottom) = (width + slope.x, -slope.x);
     let (top, bottom) = if rising { (top, bottom) } else { (bottom, top) };
@@ -274,15 +271,19 @@ pub(super) fn diagonal(metrics: Metrics, canvas: &mut Canvas, rising: bool) {
 
 /// A rounded light corner joining the center lines towards `corner`'s two edges.
 pub(super) fn arc(metrics: Metrics, canvas: &mut Canvas, corner: Corner) {
-    let thickness = metrics.box_thickness;
-    let (width, height) = (
-        f64::from(metrics.cell_width),
-        f64::from(metrics.cell_height),
-    );
-    let thick = f64::from(thickness);
-    let cx = f64::from(metrics.cell_width.saturating_sub(thickness) / 2) + thick / 2.0;
-    let cy = f64::from(metrics.cell_height.saturating_sub(thickness) / 2) + thick / 2.0;
-    let r = width.min(height) / 2.0;
+    let [start, a, c1, c2, b, end] = arc_points(metrics, corner);
+    let mut path = Path::default();
+    path.move_to(start.x, start.y)
+        .line_to(a.x, a.y)
+        .curve_to(c1.x, c1.y, c2.x, c2.y, b.x, b.y)
+        .line_to(end.x, end.y);
+    canvas.stroke_path(&path, f64::from(metrics.box_thickness), Shade::On);
+}
+
+/// The two straight segments and the cubic joining their tangencies.
+pub(super) fn arc_points(metrics: Metrics, corner: Corner) -> [DVec2; 6] {
+    let (width, height) = metrics.size();
+    let (DVec2 { x: cx, y: cy }, r) = metrics.line_circle();
     // Fraction away from the center of the middle control points.
     let s = 0.25;
     let (vertical_edge, horizontal_edge, dy, dx) = match corner {
@@ -291,12 +292,15 @@ pub(super) fn arc(metrics: Metrics, canvas: &mut Canvas, corner: Corner) {
         Corner::BottomLeft => (height, 0.0, 1.0, -1.0),
         Corner::BottomRight => (height, width, 1.0, 1.0),
     };
-    let mut path = Path::default();
-    path.move_to(cx, vertical_edge)
-        .line_to(cx, cy + dy * r)
-        .curve_to(cx, cy + dy * s * r, cx + dx * s * r, cy, cx + dx * r, cy)
-        .line_to(horizontal_edge, cy);
-    canvas.stroke_path(&path, thick, Shade::On);
+    let point = DVec2::new;
+    [
+        point(cx, vertical_edge),
+        point(cx, cy + dy * r),
+        point(cx, cy + dy * s * r),
+        point(cx + dx * s * r, cy),
+        point(cx + dx * r, cy),
+        point(horizontal_edge, cy),
+    ]
 }
 
 /// Evenly tiling dashes along the cell: `count` dashes `thick` pixels wide,

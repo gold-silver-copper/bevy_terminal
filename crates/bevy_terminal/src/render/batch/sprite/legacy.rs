@@ -395,10 +395,7 @@ fn hatching(rising: bool, canvas: &mut Canvas, metrics: Metrics) {
     canvas.clip_to_cell();
     let thick = metrics.box_thickness;
     let count = (metrics.cell_width / (2 * thick)).max(1);
-    let (width, height) = (
-        f64::from(metrics.cell_width),
-        f64::from(metrics.cell_height),
-    );
+    let (width, height) = metrics.size();
     let stride = (width / f64::from(count)).round();
     for i in 0..=2 * count {
         let offset = f64::from(i as i32 - count as i32) * stride;
@@ -417,10 +414,7 @@ fn hatching(rising: bool, canvas: &mut Canvas, metrics: Metrics) {
 }
 
 fn edge_triangle(metrics: Metrics, canvas: &mut Canvas, edge: Edge) {
-    let (width, height) = (
-        f64::from(metrics.cell_width),
-        f64::from(metrics.cell_height),
-    );
+    let (width, height) = metrics.size();
     let (middle, center) = ((height / 2.0).round(), (width / 2.0).round());
     let (a, b) = match edge {
         Edge::Top => (DVec2::new(width, 0.0), DVec2::new(0.0, 0.0)),
@@ -435,10 +429,7 @@ fn edge_triangle(metrics: Metrics, canvas: &mut Canvas, edge: Edge) {
 /// (bits top-left, top-right, bottom-left, bottom-right from the lowest).
 fn corner_diagonal_lines(metrics: Metrics, canvas: &mut Canvas, corners: u32) {
     let thick = f64::from(metrics.box_thickness);
-    let (width, height) = (
-        f64::from(metrics.cell_width),
-        f64::from(metrics.cell_height),
-    );
+    let (width, height) = metrics.size();
     let cx = f64::from(metrics.cell_width / 2 + metrics.cell_width % 2);
     let cy = f64::from(metrics.cell_height / 2 + metrics.cell_height % 2);
     let point = DVec2::new;
@@ -505,10 +496,7 @@ fn checkerboard(metrics: Metrics, canvas: &mut Canvas, parity: u32) {
 
 /// The pixel position of a cell corner, edge midpoint or center.
 fn position(metrics: Metrics, (horizontal, vertical): Position) -> DVec2 {
-    let (width, height) = (
-        f64::from(metrics.cell_width),
-        f64::from(metrics.cell_height),
-    );
+    let (width, height) = metrics.size();
     DVec2::new(
         match horizontal {
             Horizontal::Left => 0.0,
@@ -630,10 +618,7 @@ pub(super) fn ellipse_piece(
     (x, y, w, h): (f64, f64, f64, f64),
     corner: Corner,
 ) -> [DVec2; 4] {
-    let (width, height) = (
-        f64::from(metrics.cell_width),
-        f64::from(metrics.cell_height),
-    );
+    let (width, height) = metrics.size();
     let (wdth, hght) = (width * w, height * h);
     let c = (std::f64::consts::SQRT_2 - 1.0) * 4.0 / 3.0;
     let (cw, ch) = (c * wdth, c * hght);
