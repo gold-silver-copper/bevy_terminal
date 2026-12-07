@@ -175,9 +175,11 @@ pub(crate) fn sprite_codepoint(text: &str) -> Option<u32> {
 }
 
 /// Draws `codepoint` in the metrics' cell (a cell, or a wide cell's span);
-/// `None` when it is not a sprite or draws nothing.
+/// `None` when it is not a sprite, draws nothing, or the cell or its line
+/// thickness is zero.
 pub(crate) fn draw(codepoint: u32, metrics: Metrics) -> Option<Sprite> {
-    if !is_sprite(codepoint) || metrics.cell_width == 0 || metrics.cell_height == 0 {
+    let empty = metrics.cell_width == 0 || metrics.cell_height == 0 || metrics.box_thickness == 0;
+    if !is_sprite(codepoint) || empty {
         return None;
     }
     let mut canvas = Canvas::new(metrics.cell_width, metrics.cell_height);

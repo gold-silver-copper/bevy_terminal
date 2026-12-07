@@ -360,3 +360,56 @@ fn corner_blocks_and_diagonals_point_their_own_way() {
         assert_eq!(inked_corners(0x2573, metrics), [true; 4]);
     }
 }
+
+#[test]
+fn fades_are_opaque_where_they_connect_and_reverse_each_other() {
+    for (width, height, thickness) in [(8, 16, 1), (13, 25, 2), (9, 1, 1), (1, 7, 1), (1, 1, 1)] {
+        let metrics = metrics(width, height, thickness);
+        // The alphas along the line, from the top or left.
+        let profile = |codepoint, vertical| -> Vec<u8> {
+            let cell = cell_alpha(codepoint, metrics);
+            let (length, across) = if vertical {
+                (height, width)
+            } else {
+                (width, height)
+            };
+            let side = across.saturating_sub(thickness) / 2;
+            let at = |along| {
+                if vertical {
+                    (side, along)
+                } else {
+                    (along, side)
+                }
+            };
+            (0..length)
+                .map(at)
+                .map(|(x, y)| cell[(y * width + x) as usize])
+                .collect()
+        };
+        // Towards the top and the bottom, then the left and the right.
+        for (start, end, vertical) in [(0xf5d5, 0xf5d4, true), (0xf5d3, 0xf5d2, false)] {
+            let fading = profile(start, vertical);
+            let label = format!("U+{start:04X} at {width}x{height}: {fading:?}");
+            assert!(fading.windows(2).all(|pair| pair[0] <= pair[1]), "{label}");
+            assert_eq!(
+                fading.last(),
+                Some(&255),
+                "opaque where it connects: {label}"
+            );
+            if fading.len() > 1 {
+                assert_eq!(fading[0], 0, "{label}");
+            }
+            let mut reversed = profile(end, vertical);
+            reversed.reverse();
+            assert_eq!(fading, reversed, "{label}");
+        }
+    }
+}
+
+#[test]
+fn sprites_without_a_line_thickness_draw_nothing() {
+    // Hatching divides its cell by the thickness.
+    for codepoint in [0x1fb98, 0x1fb99, 0x2500] {
+        assert!(draw(codepoint, metrics(8, 16, 0)).is_none());
+    }
+}

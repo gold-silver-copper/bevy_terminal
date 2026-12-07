@@ -472,34 +472,31 @@ fn branch_node(metrics: Metrics, canvas: &mut Canvas, edges: u32, filled: bool) 
     canvas.circle(DVec2::new(cx, cy), r, (!filled).then_some(thick));
 }
 
-/// A light line from the center line fading out towards `to`.
+/// A light line along the cell from the edge opposite `to`, where it meets
+/// its neighbour opaque, fading evenly to nothing at `to`. Opposite fades
+/// are each other's reverse; a one-pixel line cannot fade and is opaque.
 fn fading_line(metrics: Metrics, canvas: &mut Canvas, to: Edge) {
     let thick = metrics.box_thickness;
-    let (width, height) = (metrics.cell_width, metrics.cell_height);
-    let h_top = height.saturating_sub(thick) / 2;
-    let v_left = width.saturating_sub(thick) / 2;
-    let (mut color, increment) = match to {
-        Edge::Top => (0.0, 255.0 / f64::from(height)),
-        Edge::Left => (0.0, 255.0 / f64::from(width)),
-        Edge::Bottom => (255.0, -255.0 / f64::from(height)),
-        Edge::Right => (255.0, -255.0 / f64::from(width)),
+    let vertical = matches!(to, Edge::Top | Edge::Bottom);
+    let (length, across) = (metrics.cell_height, metrics.cell_width);
+    let (length, across) = if vertical {
+        (length, across)
+    } else {
+        (across, length)
     };
-    match to {
-        Edge::Top | Edge::Bottom => {
-            for y in 0..height {
-                for x in v_left..v_left + thick {
-                    canvas.pixel(x as i32, y as i32, f64::round(color) as u8);
-                }
-                color += increment;
-            }
-        }
-        Edge::Left | Edge::Right => {
-            for x in 0..width {
-                for y in h_top..h_top + thick {
-                    canvas.pixel(x as i32, y as i32, f64::round(color) as u8);
-                }
-                color += increment;
-            }
+    let side = across.saturating_sub(thick) / 2;
+    // Steps from the opaque end to the faded one; a one-pixel line is all
+    // opaque end.
+    let steps = f64::from(length.saturating_sub(1).max(1));
+    for along in 0..length {
+        let from_opaque = match to {
+            Edge::Top | Edge::Left => length - 1 - along,
+            Edge::Bottom | Edge::Right => along,
+        };
+        let alpha = 255.0 - 255.0 * f64::from(from_opaque) / steps;
+        for at in side..side + thick {
+            let (x, y) = if vertical { (at, along) } else { (along, at) };
+            canvas.pixel(x as i32, y as i32, alpha.round() as u8);
         }
     }
 }
