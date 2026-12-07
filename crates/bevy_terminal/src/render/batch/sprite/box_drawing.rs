@@ -147,12 +147,12 @@ pub(super) fn draw(codepoint: u32, canvas: &mut Canvas, metrics: Metrics) {
         0x256e => arc(metrics, canvas, Corner::BottomLeft),
         0x256f => arc(metrics, canvas, Corner::TopLeft),
         0x2570 => arc(metrics, canvas, Corner::TopRight),
-        0x2571 => diagonal_rising(metrics, canvas),
-        0x2572 => diagonal_falling(metrics, canvas),
+        0x2571 => diagonal(metrics, canvas, true),
+        0x2572 => diagonal(metrics, canvas, false),
         // U+2573, the last one.
         _ => {
-            diagonal_rising(metrics, canvas);
-            diagonal_falling(metrics, canvas);
+            diagonal(metrics, canvas, true);
+            diagonal(metrics, canvas, false);
         }
     }
 }
@@ -263,40 +263,20 @@ impl Band {
     }
 }
 
-/// The slope-preserving overshoot of a cell-spanning diagonal.
-fn overshoot(metrics: Metrics) -> DVec2 {
+/// A cell-spanning diagonal, `╱` from the upper right to the lower left
+/// corner when `rising`, otherwise `╲` from the upper left to the lower
+/// right; both overshoot the cell along their own slope.
+pub(super) fn diagonal(metrics: Metrics, canvas: &mut Canvas, rising: bool) {
     let (width, height) = (
         f64::from(metrics.cell_width),
         f64::from(metrics.cell_height),
     );
-    DVec2::new((width / height).min(1.0), (height / width).min(1.0)) * 0.5
-}
-
-/// `╱`: from the upper right to the lower left corner.
-pub(super) fn diagonal_rising(metrics: Metrics, canvas: &mut Canvas) {
-    let (width, height) = (
-        f64::from(metrics.cell_width),
-        f64::from(metrics.cell_height),
-    );
-    let slope = overshoot(metrics);
+    let slope = DVec2::new((width / height).min(1.0), (height / width).min(1.0)) * 0.5;
+    let (top, bottom) = (width + slope.x, -slope.x);
+    let (top, bottom) = if rising { (top, bottom) } else { (bottom, top) };
     canvas.line(
-        DVec2::new(width + slope.x, -slope.y),
-        DVec2::new(-slope.x, height + slope.y),
-        f64::from(metrics.box_thickness),
-        Shade::On,
-    );
-}
-
-/// `╲`: from the upper left to the lower right corner.
-pub(super) fn diagonal_falling(metrics: Metrics, canvas: &mut Canvas) {
-    let (width, height) = (
-        f64::from(metrics.cell_width),
-        f64::from(metrics.cell_height),
-    );
-    let slope = overshoot(metrics);
-    canvas.line(
-        DVec2::new(-slope.x, -slope.y),
-        DVec2::new(width + slope.x, height + slope.y),
+        DVec2::new(top, -slope.y),
+        DVec2::new(bottom, height + slope.y),
         f64::from(metrics.box_thickness),
         Shade::On,
     );

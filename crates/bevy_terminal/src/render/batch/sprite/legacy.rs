@@ -2,7 +2,7 @@
 //! U+1CC00–1CEBF (Ghostty's `sprite/draw/symbols_for_legacy_computing*.zig`
 //! and `octants.txt`).
 
-use super::box_drawing::{Style, diagonal_falling, diagonal_rising, lines};
+use super::box_drawing::{Style, diagonal, lines};
 use super::canvas::{Canvas, Path, Shade};
 use super::shapes::{LEFT, LOWER, RIGHT, UPPER, block, corner_triangle_shade, full};
 use super::{Corner, Edge, Fraction, Horizontal, Metrics, Vertical, fill, fill_grid};
@@ -142,8 +142,8 @@ pub(super) fn draw(codepoint: u32, canvas: &mut Canvas, metrics: Metrics) {
             [Style::Heavy, Style::Light, Style::Heavy, Style::Light],
         ),
         0x1fbbd => {
-            diagonal_rising(metrics, canvas);
-            diagonal_falling(metrics, canvas);
+            diagonal(metrics, canvas, true);
+            diagonal(metrics, canvas, false);
             canvas.invert();
             canvas.clip_to_cell();
         }
@@ -329,21 +329,16 @@ fn blocks(codepoint: u32, canvas: &mut Canvas, metrics: Metrics) {
     let on = Shade::On;
     let eighth = 1.0 / 8.0;
     match codepoint {
-        0x1fb7c => {
-            block(metrics, canvas, LEFT, eighth, 1.0, on);
-            block(metrics, canvas, LOWER, 1.0, eighth, on);
-        }
-        0x1fb7d => {
-            block(metrics, canvas, LEFT, eighth, 1.0, on);
-            block(metrics, canvas, UPPER, 1.0, eighth, on);
-        }
-        0x1fb7e => {
-            block(metrics, canvas, RIGHT, eighth, 1.0, on);
-            block(metrics, canvas, UPPER, 1.0, eighth, on);
-        }
-        0x1fb7f => {
-            block(metrics, canvas, RIGHT, eighth, 1.0, on);
-            block(metrics, canvas, LOWER, 1.0, eighth, on);
+        // An edge and an end, round the cell: left with lower, left with
+        // upper, right with upper, right with lower.
+        0x1fb7c..=0x1fb7f => {
+            let corner = codepoint - 0x1fb7c;
+            let column = if corner < 2 { LEFT } else { RIGHT };
+            // The middle two corners are the upper ones.
+            let upper = matches!(corner, 1 | 2);
+            let row = if upper { UPPER } else { LOWER };
+            block(metrics, canvas, column, eighth, 1.0, on);
+            block(metrics, canvas, row, 1.0, eighth, on);
         }
         0x1fb80 => {
             block(metrics, canvas, UPPER, 1.0, eighth, on);

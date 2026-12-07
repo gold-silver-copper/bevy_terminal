@@ -336,3 +336,27 @@ fn legacy_medium_shades_match_the_medium_shade() {
         }
     }
 }
+
+/// Which of the cell's four corner pixels hold ink, clockwise from the top
+/// left.
+fn inked_corners(codepoint: u32, metrics: Metrics) -> [bool; 4] {
+    let (width, height) = (metrics.cell_width as usize, metrics.cell_height as usize);
+    let cell = cell_alpha(codepoint, metrics);
+    let corners = [0, width - 1, width * height - 1, width * (height - 1)];
+    corners.map(|index| cell[index] > 0)
+}
+
+#[test]
+fn corner_blocks_and_diagonals_point_their_own_way() {
+    for metrics in [metrics(8, 16, 1), metrics(13, 25, 2), metrics(20, 9, 1)] {
+        // An edge with an end leaves only the opposite corner blank.
+        assert_eq!(inked_corners(0x1fb7c, metrics), [true, false, true, true]);
+        assert_eq!(inked_corners(0x1fb7d, metrics), [true, true, false, true]);
+        assert_eq!(inked_corners(0x1fb7e, metrics), [true, true, true, false]);
+        assert_eq!(inked_corners(0x1fb7f, metrics), [false, true, true, true]);
+        // `╱` and `╲` run between opposite corners, and `╳` is both.
+        assert_eq!(inked_corners(0x2571, metrics), [false, true, false, true]);
+        assert_eq!(inked_corners(0x2572, metrics), [true, false, true, false]);
+        assert_eq!(inked_corners(0x2573, metrics), [true; 4]);
+    }
+}

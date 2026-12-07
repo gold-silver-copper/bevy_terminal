@@ -2,7 +2,7 @@
 //! drawing (Ghostty's `sprite/draw/{block,geometric_shapes,braille,
 //! powerline,branch}.zig`).
 
-use super::box_drawing::{Style, arc, diagonal_falling, diagonal_rising, lines};
+use super::box_drawing::{Style, arc, diagonal, lines};
 use super::canvas::{Canvas, Path, Shade};
 use super::{Corner, Edge, Horizontal, Metrics, Vertical, fill_grid, grid_cell};
 use bevy::math::DVec2;
@@ -251,8 +251,8 @@ pub(super) fn powerline(codepoint: u32, canvas: &mut Canvas, metrics: Metrics) {
         0xe0ba => canvas.triangle([point(w, 0.0), point(w, h), point(0.0, h)], Shade::On),
         0xe0bc => canvas.triangle([point(0.0, 0.0), point(w, 0.0), point(0.0, h)], Shade::On),
         0xe0be => canvas.triangle([point(0.0, 0.0), point(w, 0.0), point(w, h)], Shade::On),
-        0xe0b9 | 0xe0bf => diagonal_falling(metrics, canvas),
-        0xe0bb | 0xe0bd => diagonal_rising(metrics, canvas),
+        0xe0b9 | 0xe0bf => diagonal(metrics, canvas, false),
+        0xe0bb | 0xe0bd => diagonal(metrics, canvas, true),
         0xe0b1 | 0xe0b3 => {
             let mut path = Path::default();
             path.move_to(0.0, 0.0).line_to(w, h / 2.0).line_to(0.0, h);
