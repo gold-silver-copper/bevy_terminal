@@ -2993,6 +2993,62 @@ fn sprites_without_atlas_room_are_blank_until_the_atlas_restarts() {
     );
 }
 
+/// Shaping draws single sprite codepoints over their whole cell span, and
+/// offers the unallocated U+1FB93 and multi-codepoint text to the font.
+#[test]
+fn only_single_sprite_codepoints_are_drawn_as_sprites() {
+    use bevy::ecs::system::SystemState;
+    let mut app = text_app();
+    let config = TerminalRenderConfig {
+        sizing: TerminalSizing::Fixed {
+            cell_size: Vec2::new(10.0, 20.0),
+            font_size: 16.0,
+        },
+        ..default()
+    };
+    let (raster, _) = initial(&config, 38.4);
+    let mut atlas = UnifiedGlyphAtlas::default();
+    let mut shapes = ShapeCaches::default();
+    let mut stats = TerminalStats::default();
+    let mut resources = SystemState::<TextResources>::new(app.world_mut());
+    let mut text = resources.get_mut(app.world_mut()).unwrap();
+    let mut cx = text.context();
+    let mut context = ShapeContext {
+        layout: RunLayout {
+            config: &config,
+            raster,
+            viewport: Vec2::splat(100.0),
+        },
+        cx: &mut cx,
+        shapes: &mut shapes,
+        atlas: &mut atlas,
+        stats: &mut stats,
+    };
+    for (symbol, columns) in [
+        ("\u{1fb92}", 1),
+        ("\u{1fb93}", 1),
+        ("\u{1fb94}", 2),
+        ("\u{2502}\u{2502}", 1),
+    ] {
+        let run = Run {
+            text: symbol,
+            face: Face::Regular,
+            columns,
+        };
+        drop(cached_shape(&mut context, run));
+    }
+    let cell = raster.cell_size.as_uvec2();
+    let mut sprites: Vec<_> = (atlas.glyphs.keys())
+        .filter_map(|key| match key {
+            AtlasKey::Sprite { codepoint, size } => Some((*codepoint, *size)),
+            _ => None,
+        })
+        .collect();
+    sprites.sort_by_key(|(codepoint, _)| *codepoint);
+    let wide = UVec2::new(2 * cell.x, cell.y);
+    assert_eq!(sprites, [(0x1fb92, cell), (0x1fb94, wide)]);
+}
+
 /// The renderer's components follow the grid as soon as commands apply,
 /// without waiting for an update: they appear on spawn, go when the grid is
 /// removed, and come back (with a new image) when it returns.

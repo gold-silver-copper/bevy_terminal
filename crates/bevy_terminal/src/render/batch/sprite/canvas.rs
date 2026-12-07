@@ -290,17 +290,18 @@ impl Canvas {
     }
 
     /// A circle of `radius`: filled, or stroked inside its edge `stroke`
-    /// pixels wide.
+    /// pixels wide. A stroke as wide as the radius leaves no hole, so the
+    /// circle is filled.
     pub(crate) fn circle(&mut self, center: DVec2, radius: f64, stroke: Option<f64>) {
         let mut path = Path::default();
         match stroke {
-            None => {
-                path.circle(center, radius);
-                self.fill_path(&path, Shade::On);
-            }
-            Some(width) => {
+            Some(width) if width < radius => {
                 path.circle(center, radius - width / 2.0);
                 self.stroke_path(&path, width, Shade::On);
+            }
+            _ => {
+                path.circle(center, radius);
+                self.fill_path(&path, Shade::On);
             }
         }
     }
@@ -577,6 +578,26 @@ mod tests {
         assert_eq!(sprite.size, UVec2::new(8, 8));
         assert_eq!(sprite.alpha[0], 255);
         assert_eq!(sprite.alpha[9], 0, "inside the one-pixel band");
+    }
+
+    #[test]
+    fn a_stroke_that_consumes_its_circle_fills_it() {
+        let drawn = |size: u32, center: f64, radius: f64, stroke: Option<f64>| {
+            let mut canvas = Canvas::new(size, size);
+            canvas.circle(DVec2::splat(center), radius, stroke);
+            canvas.finish()
+        };
+        for (size, radius, stroke) in [(1, 0.5, 1.0), (4, 2.0, 2.0), (4, 1.5, 3.0)] {
+            let center = f64::from(size) / 2.0;
+            let filled = drawn(size, center, radius, None);
+            assert!(filled.is_some(), "radius {radius}");
+            assert_eq!(drawn(size, center, radius, Some(stroke)), filled);
+        }
+        // A thin stroke keeps its hole.
+        let ring = drawn(8, 4.0, 4.0, Some(1.0)).unwrap();
+        let middle = (4 - ring.offset.y) as u32 * ring.size.x + (4 - ring.offset.x) as u32;
+        assert_eq!(ring.alpha[middle as usize], 0);
+        assert_ne!(Some(ring), drawn(8, 4.0, 4.0, None));
     }
 
     #[test]

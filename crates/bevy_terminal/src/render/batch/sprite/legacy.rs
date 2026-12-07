@@ -372,8 +372,6 @@ fn blocks(codepoint: u32, canvas: &mut Canvas, metrics: Metrics) {
             full(metrics, canvas, Shade::Medium);
             block(metrics, canvas, LOWER, 1.0, 0.5, on);
         }
-        // Unallocated.
-        0x1fb93 => {}
         0x1fb94 => {
             full(metrics, canvas, Shade::Medium);
             block(metrics, canvas, RIGHT, 0.5, 1.0, on);
@@ -492,7 +490,8 @@ fn cell_diagonals(codepoint: u32, canvas: &mut Canvas, metrics: Metrics) {
 fn checkerboard(metrics: Metrics, canvas: &mut Canvas, parity: u32) {
     let (width, height) = (metrics.cell_width, metrics.cell_height);
     let x_size = 4;
-    let y_size = (4.0 * (f64::from(height) / f64::from(width))).round() as u32;
+    // At least one row, so a wide, shallow cell still alternates.
+    let y_size = ((4.0 * (f64::from(height) / f64::from(width))).round() as u32).max(1);
     for x in 0..x_size {
         let (x0, x1) = (width * x / x_size, width * (x + 1) / x_size);
         for y in 0..y_size {

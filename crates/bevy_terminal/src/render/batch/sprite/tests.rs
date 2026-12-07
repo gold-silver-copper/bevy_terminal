@@ -470,6 +470,35 @@ fn ellipse_pieces_trace_their_quarter_in_order() {
     assert_eq!([top_right[2].x, bottom_right[1].x], [top_right[3].x; 2]);
 }
 
+/// The two checkerboards are each other's negative, even in a cell too
+/// shallow for a whole checker row.
+#[test]
+fn checkerboards_are_complementary_in_shallow_cells() {
+    for (width, height) in [(40, 4), (9, 17), (8, 2)] {
+        let metrics = metrics(width, height, 1);
+        let [even, odd] = [0x1fb95, 0x1fb96].map(|codepoint| cell_alpha(codepoint, metrics));
+        let label = format!("{width}x{height}");
+        assert!(even.iter().any(|alpha| *alpha > 0), "{label}");
+        assert!(odd.iter().any(|alpha| *alpha > 0), "{label}");
+        assert!(
+            even.iter().zip(&odd).all(|(e, o)| (*e > 0) != (*o > 0)),
+            "{label}"
+        );
+    }
+}
+
+/// The unallocated U+1FB93 between two sprites is left to the font.
+#[test]
+fn the_unallocated_legacy_codepoint_is_not_a_sprite() {
+    assert!(is_sprite(0x1fb92) && is_sprite(0x1fb94));
+    assert!(!is_sprite(0x1fb93));
+    assert_eq!(sprite_codepoint("\u{1fb92}"), Some(0x1fb92));
+    assert_eq!(sprite_codepoint("\u{1fb94}"), Some(0x1fb94));
+    assert_eq!(sprite_codepoint("\u{1fb93}"), None);
+    assert_eq!(sprite_codepoint("\u{1fb92}\u{1fb94}"), None);
+    assert!(draw(0x1fb93, metrics(9, 17, 1)).is_none());
+}
+
 #[test]
 fn sprites_without_a_line_thickness_draw_nothing() {
     // Hatching divides its cell by the thickness.
