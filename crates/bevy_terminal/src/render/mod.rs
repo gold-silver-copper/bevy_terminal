@@ -523,6 +523,35 @@ mod tests {
         assert_eq!(reversed.underline, reversed.foreground);
     }
 
+    /// The advance probe requests the regular face as the renderer does:
+    /// upright and of normal weight, whatever else is configured.
+    #[test]
+    fn the_advance_probe_requests_the_plain_regular_face() {
+        use super::batch::metrics::PROBE_FONT_SIZE;
+        let regular = FontSource::from("regular");
+        let styled = FontFaces {
+            bold: Some(FontSource::from("bold")),
+            italic: Some(FontSource::from("italic")),
+            bold_italic: Some(FontSource::from("bold italic")),
+            ..FontFaces::regular(regular.clone())
+        };
+        let expected = TextFont {
+            font: regular.clone(),
+            font_size: PROBE_FONT_SIZE.into(),
+            ..default()
+        };
+        for faces in [FontFaces::regular(regular), styled] {
+            for synthesize in [true, false] {
+                let faces = FontFaces {
+                    synthesize,
+                    ..faces.clone()
+                };
+                let probe = text_font(&faces, PROBE_FONT_SIZE, Face::Regular);
+                assert_eq!(probe, expected, "{faces:?}");
+            }
+        }
+    }
+
     #[test]
     fn font_faces_fall_back_in_order() {
         let regular = FontSource::from("regular");

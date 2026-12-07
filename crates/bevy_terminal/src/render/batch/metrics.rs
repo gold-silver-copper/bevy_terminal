@@ -1,7 +1,7 @@
 //! Font measurement and effective raster geometry.
 use super::constraint::Metrics as FaceMetrics;
 use super::shaping::{RunLayout, shape_run, text_element};
-use super::{Face, TerminalRenderConfig, TextContext};
+use super::{Face, TerminalRenderConfig, TextContext, text_font};
 use crate::render::{FontFaces, TerminalSizing};
 use bevy::{
     prelude::*,
@@ -41,11 +41,7 @@ pub(in crate::render) fn measure_advance(
     font_cx: &mut FontCx,
     layout_cx: &mut LayoutCx,
 ) -> Result<f32, AdvanceError> {
-    let font = TextFont {
-        font: faces.regular.clone(),
-        font_size: PROBE_FONT_SIZE.into(),
-        ..default()
-    };
+    let font = text_font(faces, PROBE_FONT_SIZE, Face::Regular);
     let probe = "0".repeat(PROBE_GLYPHS);
     let mut computed = ComputedTextBlock::default();
     let element = text_element(&probe, &font, PROBE_FONT_SIZE);

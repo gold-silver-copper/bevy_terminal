@@ -133,7 +133,7 @@ nonzero alpha; that is not a general completion signal for changing content.
 `RasterConfig.scale` is an explicit physical-to-logical pixel ratio, defaulting to
 `1.0`. The renderer never inspects windows, UI nodes, or cameras. Applications
 choose scale for their target and update configuration before renderer sync.
-Non-finite/non-positive scales fall back to `1.0`; positive scales clamp to `1..=8`.
+Non-finite/non-positive scales fall back to `1.0`; positive scales clamp to `0.25..=8.0`.
 Fractional logical cells remain available through measured geometry.
 
 `examples/common/app.rs` demonstrates single-window UI layout and DPI policy.

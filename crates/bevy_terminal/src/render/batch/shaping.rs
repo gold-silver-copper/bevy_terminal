@@ -195,10 +195,12 @@ pub(super) fn is_symbol(text: &str) -> bool {
     })
 }
 
-/// Powerline private-use glyphs: the only symbols that are graphics
-/// elements, so the symbol after one may still spread into a blank
-/// neighbour (Ghostty's `isSymbol(prev) and !isGraphicsElement(prev)`; box
-/// drawing, block elements and legacy computing are never symbols).
+/// Powerline private-use glyphs (U+E0B0–U+E0D7): the only symbols treated as
+/// graphics elements here, so the symbol after one may still spread into a
+/// blank neighbour (Ghostty's `isSymbol(prev) and !isGraphicsElement(prev)`).
+/// Other private-use symbols are not, even those drawn as sprites (the
+/// branch drawings from U+F5D0); box drawing, block elements and legacy
+/// computing are never symbols.
 pub(super) fn is_powerline(text: &str) -> bool {
     text.chars()
         .next()

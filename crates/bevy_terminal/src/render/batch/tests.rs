@@ -1543,14 +1543,33 @@ fn grid_and_scale_helpers() {
     );
     // Each axis on its own: alone, an infinite size has no budget and fits
     // one cell; a measured cell's texture is one, and infinity fills it.
+    // Sizes past the texture fill it; negative, zero and NaN fit one cell.
     let cell = CellGeometry {
         physical_size: Vec2::new(10.0, 20.0),
         raster_scale: 1.0,
         texture_limit: 100,
     };
     let (inf, nan, neg) = (f32::INFINITY, f32::NAN, f32::NEG_INFINITY);
-    let columns = [(55.0, 5, 5), (nan, 1, 1), (inf, 1, 10), (neg, 1, 1)];
-    let rows = [(45.0, 2, 2), (nan, 1, 1), (inf, 1, 5), (neg, 1, 1)];
+    let columns = [
+        (55.0, 5, 5),
+        (49.99, 4, 4),
+        (150.0, 15, 10),
+        (0.0, 1, 1),
+        (-5.0, 1, 1),
+        (nan, 1, 1),
+        (inf, 1, 10),
+        (neg, 1, 1),
+    ];
+    let rows = [
+        (45.0, 2, 2),
+        (39.99, 1, 1),
+        (150.0, 7, 5),
+        (0.0, 1, 1),
+        (-5.0, 1, 1),
+        (nan, 1, 1),
+        (inf, 1, 5),
+        (neg, 1, 1),
+    ];
     for (x, alone_x, measured_x) in columns {
         for (y, alone_y, measured_y) in rows {
             let size = Vec2::new(x, y);
@@ -1560,6 +1579,53 @@ fn grid_and_scale_helpers() {
             assert_eq!(cell.grid_for(size), measured, "{size}");
         }
     }
+    // A texture budget larger than any grid still bounds the total cells.
+    let unbounded = CellGeometry {
+        physical_size: Vec2::ONE,
+        raster_scale: 1.0,
+        texture_limit: u32::MAX,
+    };
+    let filled = unbounded.grid_for(Vec2::INFINITY);
+    assert!(
+        filled.area() <= TerminalGrid::MAX_CELLS && filled.width > 1,
+        "{filled:?}"
+    );
+}
+
+/// Stats count quads by the pass painting them: an opaque block is drawn in
+/// the glyph pass and a partial repaint's row clear in the background pass;
+/// quads of one texture split into batches where their blending changes.
+#[test]
+fn stats_count_paint_passes_and_batches_split_on_blending() {
+    let mut app = text_app();
+    let entity = app.world_mut().spawn(TerminalGrid::new((4, 1))).id();
+    for _ in 0..4 {
+        app.update();
+    }
+    drain_pending(&mut app);
+    let mut blocks = TerminalGrid::new((4, 1));
+    blocks.set_cursor_visible(false);
+    blocks.set_cell((0, 0), &TerminalCell::new("█"));
+    app.world_mut().entity_mut(entity).insert(blocks);
+    app.update();
+    assert!(queued(app.world(), entity).unwrap().clear.is_some());
+    let stats = *app.world().get::<TerminalStats>(entity).unwrap();
+    let counts = |stats: TerminalStats| (stats.solid_quads, stats.glyph_quads, stats.draw_batches);
+    assert_eq!(counts(stats), (0, 1, 1), "{stats}");
+
+    drain_pending(&mut app);
+    grid(&mut app, entity).set_cell((1, 0), &TerminalCell::new("█"));
+    app.update();
+    let scene = queued(app.world(), entity).unwrap();
+    assert!(scene.clear.is_none());
+    assert!(
+        scene
+            .batches
+            .iter()
+            .all(|batch| batch.texture == scene.atlas)
+    );
+    let stats = *app.world().get::<TerminalStats>(entity).unwrap();
+    assert_eq!(counts(stats), (1, 2, 2), "{stats}");
 }
 
 #[test]
