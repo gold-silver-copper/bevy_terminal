@@ -1521,6 +1521,25 @@ fn grid_and_scale_helpers() {
         grid_for(Vec2::ZERO, Vec2::new(10.0, 20.0)),
         GridSize::new(1, 1)
     );
+    // Each axis on its own: alone, an infinite size has no budget and fits
+    // one cell; a measured cell's texture is one, and infinity fills it.
+    let cell = CellGeometry {
+        physical_size: Vec2::new(10.0, 20.0),
+        raster_scale: 1.0,
+        texture_limit: 100,
+    };
+    let (inf, nan, neg) = (f32::INFINITY, f32::NAN, f32::NEG_INFINITY);
+    let columns = [(55.0, 5, 5), (nan, 1, 1), (inf, 1, 10), (neg, 1, 1)];
+    let rows = [(45.0, 2, 2), (nan, 1, 1), (inf, 1, 5), (neg, 1, 1)];
+    for (x, alone_x, measured_x) in columns {
+        for (y, alone_y, measured_y) in rows {
+            let size = Vec2::new(x, y);
+            let alone = grid_for(size, cell.physical_size());
+            assert_eq!(alone, GridSize::new(alone_x, alone_y), "{size}");
+            let measured = GridSize::new(measured_x, measured_y);
+            assert_eq!(cell.grid_for(size), measured, "{size}");
+        }
+    }
 }
 
 #[test]

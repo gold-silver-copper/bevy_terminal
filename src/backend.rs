@@ -167,13 +167,6 @@ impl RatatuiBackend {
         self.grid.set_cursor_position(*cursor);
     }
 
-    /// Notes where the cursor was put as where resizes return it to.
-    fn keep_cursor(&mut self, position: CellPosition) {
-        if let Some((_, cursor)) = &mut self.written {
-            *cursor = position;
-        }
-    }
-
     /// Resizes the grid to the largest that fits `physical_size` pixels at
     /// the cell `texture` measured (see
     /// [`CellGeometry::grid_for`](bevy_terminal::prelude::CellGeometry::grid_for)), and
@@ -425,15 +418,16 @@ impl Backend for RatatuiBackend {
         // The grid clamps the cursor into itself, as a terminal does.
         let position = position.into();
         self.grid.set_cursor_position((position.x, position.y));
-        // As asked for, not as this grid clamped it.
-        self.keep_cursor(CellPosition::new(position.x, position.y));
+        // Resizes return the cursor to where it was asked for, not to where
+        // this grid clamped it.
+        if let Some((_, kept)) = &mut self.written {
+            *kept = CellPosition::new(position.x, position.y);
+        }
         Ok(())
     }
 
     fn clear(&mut self) -> Result<(), Self::Error> {
-        self.written = None;
-        self.grid.clear();
-        Ok(())
+        self.clear_region(ClearType::All)
     }
 
     fn clear_region(&mut self, clear_type: ClearType) -> Result<(), Self::Error> {
@@ -1027,6 +1021,13 @@ mod tests {
         assert_eq!(backend.get_cursor_position().unwrap(), Position::new(1, 1));
         backend.resize(6, 3);
         assert_eq!(backend.get_cursor_position().unwrap(), Position::new(4, 1));
+        // Clearing ends restoring the frame: nothing it erased comes back.
+        let mut backend = RatatuiBackend::new(4, 1);
+        draw_text(&mut backend, "ABCD", 4);
+        backend.resize(2, 1);
+        backend.clear().unwrap();
+        backend.resize(4, 1);
+        assert_eq!(backend.grid().row_text(0), "    ");
         // Appending without scrolling moves the kept cursor from where it was
         // put, not from where the smaller grid clamped it.
         let mut backend = RatatuiBackend::new(6, 3);
