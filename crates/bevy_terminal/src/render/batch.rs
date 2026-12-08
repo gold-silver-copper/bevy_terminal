@@ -1217,9 +1217,11 @@ fn sync_terminal(
             // render world. If a newer payload is already waiting in the main world, make its
             // replacement a complete image of the newest grid so rows changed by an intermediate
             // payload cannot be lost when that payload is superseded.
+            //
             // On multi-row grids where every row changed, a full scene clears in hardware
             // (`LoadOp::Clear`) instead of emitting per-row clear quads and merges vertical
-            // background runs.
+            // background runs. Single-row grids stay partial since a single band clear costs the
+            // same and preserves the single-row partial-repaint contract.
             if submissions.all_drawn()
                 && (rows.len() < usize::from(now.size.height) || now.size.height <= 1)
             {

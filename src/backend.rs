@@ -285,23 +285,18 @@ fn translate_cell(cell: &Cell) -> TerminalCell {
         underline: translate_color(cell.underline_color),
         flags: translate_modifier(cell.modifier),
     };
+    let forced_width = match cell.diff_option {
+        CellDiffOption::ForcedWidth(width) => Some(width.get()),
+        CellDiffOption::None | CellDiffOption::Skip | CellDiffOption::AlwaysUpdate => None,
+    };
     let raw = cell.symbol();
     if let [byte] = *raw.as_bytes()
         && (0x20..0x7f).contains(&byte)
     {
-        let width = match cell.diff_option {
-            CellDiffOption::ForcedWidth(width) => width.get(),
-            CellDiffOption::None | CellDiffOption::Skip | CellDiffOption::AlwaysUpdate => 1,
-        };
-        return TerminalCell::wide(raw, width).with_style(style);
+        return TerminalCell::wide(raw, forced_width.unwrap_or(1)).with_style(style);
     }
     let symbol = printable(raw);
-    let width = match cell.diff_option {
-        CellDiffOption::ForcedWidth(width) => width.get(),
-        CellDiffOption::None | CellDiffOption::Skip | CellDiffOption::AlwaysUpdate => {
-            symbol.cell_width()
-        }
-    };
+    let width = forced_width.unwrap_or_else(|| symbol.cell_width());
     TerminalCell::wide(&symbol, width).with_style(style)
 }
 

@@ -1063,10 +1063,10 @@ pub(super) fn cached_shape<'s>(
                 });
             return Cow::Borrowed(&[]);
         };
-        // Zero-area bitmaps (e.g. invisible/control glyphs from Bevy's shaper)
-        // draw nothing; skipping them avoids falling back to Bevy's atlas
-        // texture and splitting draw batches.
-        if rect.is_empty() || size.x <= 0.0 || size.y <= 0.0 {
+        // Zero-area bitmaps (e.g. spaces or invisible glyphs from Bevy's
+        // shaper) draw nothing; skipping them avoids falling back to Bevy's
+        // atlas texture and splitting draw batches.
+        if rect.is_empty() || !(size.x > 0.0 && size.y > 0.0) {
             continue;
         }
         let source = SourceGlyph { texture, rect };
