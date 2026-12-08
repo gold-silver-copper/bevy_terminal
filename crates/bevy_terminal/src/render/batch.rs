@@ -1217,7 +1217,12 @@ fn sync_terminal(
             // render world. If a newer payload is already waiting in the main world, make its
             // replacement a complete image of the newest grid so rows changed by an intermediate
             // payload cannot be lost when that payload is superseded.
-            if submissions.all_drawn() {
+            // On multi-row grids where every row changed, a full scene clears in hardware
+            // (`LoadOp::Clear`) instead of emitting per-row clear quads and merges vertical
+            // background runs.
+            if submissions.all_drawn()
+                && (rows.len() < usize::from(now.size.height) || now.size.height <= 1)
+            {
                 Repaint::Rows(rows)
             } else {
                 Repaint::Full

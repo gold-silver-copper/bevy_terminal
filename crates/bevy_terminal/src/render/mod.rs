@@ -385,44 +385,68 @@ fn blink_hidden(elapsed: f64, frequency_hz: Option<f32>) -> bool {
 }
 
 /// A cell's colours resolved against the theme, with its attributes.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 struct ResolvedStyle {
     foreground: LinearRgba,
     background: LinearRgba,
+    background_luminance: f32,
     underline: LinearRgba,
     flags: StyleFlags,
 }
 
 impl ResolvedStyle {
     /// Whether any of `flags` is set.
+    #[inline]
     fn any(&self, flags: StyleFlags) -> bool {
         self.flags.intersects(flags)
     }
 
+    #[inline]
     fn face(&self) -> Face {
         Face::of(self.flags)
     }
 
+    #[inline]
     fn new(cell: &TerminalCell, palette: &Palette) -> Self {
-        let mut foreground = palette.resolve(cell.style.foreground, palette.foreground);
-        let mut background = palette.resolve(cell.style.background, palette.background);
-        if cell.style.has(StyleFlags::REVERSED) {
-            std::mem::swap(&mut foreground, &mut background);
-        }
-        let mut underline = palette.resolve(cell.style.underline, foreground);
-        if cell.style.has(StyleFlags::DIM) {
-            foreground = foreground.dim(background);
-            underline = underline.dim(background);
-        }
-        if cell.style.has(StyleFlags::HIDDEN) {
+        let flags = cell.style.flags;
+        let underlined = flags.contains(StyleFlags::UNDERLINED);
+        let (mut foreground, background, mut underline) = if flags.contains(StyleFlags::DIM) {
+            let mut fg = palette.resolve(cell.style.foreground, palette.foreground);
+            let mut bg = palette.resolve(cell.style.background, palette.background);
+            if flags.contains(StyleFlags::REVERSED) {
+                std::mem::swap(&mut fg, &mut bg);
+            }
+            let ul = if underlined {
+                palette.resolve(cell.style.underline, fg).dim(bg).linear
+            } else {
+                LinearRgba::NONE
+            };
+            (fg.dim(bg).linear, bg.linear, ul)
+        } else {
+            let mut fg = palette.resolve_linear(cell.style.foreground, palette.foreground.linear);
+            let mut bg = palette.resolve_linear(cell.style.background, palette.background.linear);
+            if flags.contains(StyleFlags::REVERSED) {
+                std::mem::swap(&mut fg, &mut bg);
+            }
+            let ul = if underlined {
+                palette.resolve_linear(cell.style.underline, fg)
+            } else {
+                LinearRgba::NONE
+            };
+            (fg, bg, ul)
+        };
+        if flags.contains(StyleFlags::HIDDEN) {
             foreground = background;
             underline = background;
         }
         Self {
-            foreground: foreground.linear,
-            background: background.linear,
-            underline: underline.linear,
-            flags: cell.style.flags,
+            foreground,
+            background,
+            background_luminance: 0.2126 * background.red
+                + 0.7152 * background.green
+                + 0.0722 * background.blue,
+            underline,
+            flags,
         }
     }
 }

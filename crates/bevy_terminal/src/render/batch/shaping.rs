@@ -681,6 +681,16 @@ impl ShapeCaches {
         }
     }
 
+    /// Fast lookup for a single-byte ASCII symbol in the current generation.
+    #[inline]
+    pub(super) fn lookup_ascii(&self, face: Face, byte: u8) -> Option<&[CachedGlyph]> {
+        let shapes = self.narrow.get(face.index())?;
+        let index = *shapes.ascii.get(usize::from(byte))?;
+        (index != ASCII_UNCACHED)
+            .then(|| self.entries.get(index as usize).map(Vec::as_slice))
+            .flatten()
+    }
+
     /// The glyphs of the run at `index`.
     pub(super) fn entry(&self, index: usize) -> &[CachedGlyph] {
         self.entries.get(index).map_or(&[], Vec::as_slice)
@@ -1063,6 +1073,12 @@ pub(super) fn cached_shape<'s>(
                 });
             return Cow::Borrowed(&[]);
         };
+        // Zero-area bitmaps (e.g. invisible/control glyphs from Bevy's shaper)
+        // draw nothing; skipping them avoids falling back to Bevy's atlas
+        // texture and splitting draw batches.
+        if rect.is_empty() || size.x <= 0.0 || size.y <= 0.0 {
+            continue;
+        }
         let source = SourceGlyph { texture, rect };
         let scaled = stretch.map(|_| size.as_uvec2());
         // Without room in the atlas, or CPU pixels to copy, it is drawn from
