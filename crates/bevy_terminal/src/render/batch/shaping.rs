@@ -142,6 +142,19 @@ pub(super) fn shape_run(
         cx.failure.get_or_insert(failure);
         return None;
     }
+    if layout.glyphs.iter().any(|glyph| {
+        let bitmap = glyph_rect(glyph);
+        !(bitmap.min.is_finite()
+            && bitmap.max.is_finite()
+            && glyph.atlas_info.rect.min.is_finite()
+            && glyph.atlas_info.rect.max.is_finite())
+    }) {
+        cx.failure
+            .get_or_insert_with(|| ShapingFailure::AtlasUnavailable {
+                fonts: Box::new(config.font.clone()),
+            });
+        return None;
+    }
     #[cfg(test)]
     if step == tests::Scripted::NoInk {
         layout.glyphs.clear();
@@ -1042,13 +1055,6 @@ pub(super) fn cached_shape<'s>(
     for glyph in fitted.run.glyphs {
         let bitmap = glyph_rect(&glyph);
         let atlas_rect = glyph.atlas_info.rect;
-        if !(bitmap.min.is_finite()
-            && bitmap.max.is_finite()
-            && atlas_rect.min.is_finite()
-            && atlas_rect.max.is_finite())
-        {
-            return fail(cx);
-        }
         // The part of Bevy's atlas drawn, the box it is drawn in, and how
         // much wider that box is.
         let (rect, offset, size, widen) = match stretch {
@@ -1848,6 +1854,89 @@ mod tests {
                 context.cx.failure = None;
                 assert_eq!(cached_shape(&mut context, run).len(), 2);
                 assert!(context.shapes.lookup(run.face, run.text, 1).is_some());
+            },
+        );
+
+        // Corrupting only the initial raster before rescaling (`fit_run`) must
+        // also fail closed instead of letting a clean retry mask the fault.
+        with_font_layout(
+            include_bytes!("../../../assets/fonts/fidelity/FidelityNerdSymbols.ttf"),
+            Vec2::new(4200.0, 40.0),
+            20.0,
+            |layout, cx| {
+                let run = Run {
+                    text: "\u{e0c0}0",
+                    face: Face::Regular,
+                    columns: 1,
+                };
+                let initial = shape_run(run.text, run.face, layout, cx).unwrap();
+                assert_eq!(initial.glyphs.len(), 2);
+                let target_texture = initial.glyphs[1].atlas_info.texture;
+                let target_rect = initial.glyphs[1].atlas_info.rect.as_urect();
+                let translate = Vec2::new(0.0, layout.raster.baseline - initial.baseline);
+                let fitted = fit_run(run, layout, cx, initial, translate).unwrap();
+                assert!(fitted.stretch.is_some());
+                assert_ne!(
+                    fitted.run.glyphs[1].atlas_info.texture, target_texture,
+                    "rescaling must select a distinct retry atlas"
+                );
+
+                let mut saved = None;
+                for atlases in cx.font_atlas_set.values_mut() {
+                    for atlas in atlases.iter_mut() {
+                        if atlas.texture.id() != target_texture {
+                            continue;
+                        }
+                        for loc in atlas.glyph_to_atlas_index.values_mut() {
+                            if atlas.texture_atlas.textures[loc.glyph_index] == target_rect {
+                                saved = Some((
+                                    loc.offset,
+                                    atlas.texture_atlas.textures[loc.glyph_index],
+                                ));
+                                loc.offset.x = f32::INFINITY;
+                                atlas.texture_atlas.textures[loc.glyph_index] =
+                                    URect::new(0, 0, 0, 1);
+                            }
+                        }
+                    }
+                }
+                let (saved_offset, saved_rect) = saved.expect("initial second glyph in atlas");
+
+                let (mut shapes, mut atlas) =
+                    (ShapeCaches::default(), UnifiedGlyphAtlas::default());
+                let mut stats = TerminalStats::default();
+                let mut context = ShapeContext {
+                    layout,
+                    cx,
+                    shapes: &mut shapes,
+                    atlas: &mut atlas,
+                    stats: &mut stats,
+                };
+                assert!(cached_shape(&mut context, run).is_empty());
+                assert!(
+                    matches!(
+                        context.cx.failure,
+                        Some(ShapingFailure::AtlasUnavailable { .. })
+                    ),
+                    "corrupt initial raster must fail closed before rescaling"
+                );
+                assert_eq!(context.shapes.lookup(run.face, run.text, 1), None);
+
+                for atlases in context.cx.font_atlas_set.values_mut() {
+                    for atlas in atlases.iter_mut() {
+                        if atlas.texture.id() != target_texture {
+                            continue;
+                        }
+                        for loc in atlas.glyph_to_atlas_index.values_mut() {
+                            if loc.offset.x.is_infinite() {
+                                loc.offset = saved_offset;
+                                atlas.texture_atlas.textures[loc.glyph_index] = saved_rect;
+                            }
+                        }
+                    }
+                }
+                context.cx.failure = None;
+                assert_eq!(cached_shape(&mut context, run).len(), 2);
             },
         );
     }
