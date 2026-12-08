@@ -285,13 +285,16 @@ fn translate_cell(cell: &Cell) -> TerminalCell {
         underline: translate_color(cell.underline_color),
         flags: translate_modifier(cell.modifier),
     };
-    let symbol = printable(cell.symbol());
-    let width = match cell.diff_option {
-        CellDiffOption::ForcedWidth(width) => width.get(),
-        CellDiffOption::None | CellDiffOption::Skip | CellDiffOption::AlwaysUpdate => {
-            symbol.cell_width()
-        }
+    let forced_width = match cell.diff_option {
+        CellDiffOption::ForcedWidth(width) => Some(width.get()),
+        CellDiffOption::None | CellDiffOption::Skip | CellDiffOption::AlwaysUpdate => None,
     };
+    let raw = cell.symbol();
+    if matches!(raw.as_bytes(), [b' '..=b'~']) {
+        return TerminalCell::wide(raw, forced_width.unwrap_or(1)).with_style(style);
+    }
+    let symbol = printable(raw);
+    let width = forced_width.unwrap_or_else(|| symbol.cell_width());
     TerminalCell::wide(&symbol, width).with_style(style)
 }
 
@@ -600,6 +603,48 @@ mod tests {
             assert_eq!(printable(other), "c", "{other:?}");
         }
         assert!(matches!(printable("e\u{301}"), Cow::Borrowed(_)));
+    }
+
+    #[test]
+    fn ascii_fast_path_matches_slow_path_and_respects_forced_width() {
+        use std::num::NonZeroU16;
+        let style = Style::new()
+            .fg(Color::Rgb(10, 20, 30))
+            .bg(Color::Indexed(42))
+            .add_modifier(Modifier::BOLD);
+        let expected_style = TerminalStyle {
+            foreground: translate_color(Color::Rgb(10, 20, 30)),
+            background: translate_color(Color::Indexed(42)),
+            underline: TerminalColor::Default,
+            flags: StyleFlags::BOLD,
+        };
+        for byte in 0u8..=127 {
+            let bytes = [byte];
+            let symbol = std::str::from_utf8(&bytes).unwrap();
+            let mut cell = Cell::default();
+            cell.set_symbol(symbol).set_style(style);
+            let got = translate_cell(&cell);
+            let expected_symbol = printable(symbol);
+            let expected = TerminalCell::wide(&expected_symbol, expected_symbol.cell_width())
+                .with_style(expected_style);
+            assert_eq!(got, expected, "byte {byte:#04x}");
+        }
+        for other in ["", "é", "AB"] {
+            let mut cell = Cell::default();
+            cell.set_symbol(other).set_style(style);
+            let expected_symbol = printable(other);
+            let expected = TerminalCell::wide(&expected_symbol, expected_symbol.cell_width())
+                .with_style(expected_style);
+            assert_eq!(translate_cell(&cell), expected, "{other:?}");
+        }
+        let mut forced = Cell::new("A");
+        forced
+            .set_style(style)
+            .set_diff_option(CellDiffOption::ForcedWidth(NonZeroU16::new(2).unwrap()));
+        let translated = translate_cell(&forced);
+        assert_eq!(translated.symbol(), "A");
+        assert_eq!(translated.occupancy().columns(), 2);
+        assert_eq!(translated.style, expected_style);
     }
 
     #[test]

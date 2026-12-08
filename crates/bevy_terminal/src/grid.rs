@@ -13,7 +13,7 @@ use std::{
 use bevy::prelude::Component;
 
 use crate::render::TerminalRenderConfig;
-use crate::scene::{CellPosition, GridSize, TerminalCell};
+use crate::scene::{CellOccupancy, CellPosition, GridSize, TerminalCell};
 
 /// A grid of terminal cells and a cursor.
 ///
@@ -327,11 +327,26 @@ impl TerminalGrid {
     /// grid.
     fn write(&mut self, position: CellPosition, cell: &TerminalCell) -> bool {
         let x = usize::from(position.x);
-        let Some(row) =
-            (self.cells.chunks_mut(usize::from(self.size.width).max(1))).nth(position.y.into())
+        let width = usize::from(self.size.width);
+        let Some(row) = usize::from(position.y)
+            .checked_mul(width)
+            .and_then(|start| Some(start..start.checked_add(width)?))
+            .and_then(|range| self.cells.get_mut(range))
         else {
             return false;
         };
+        // Fast path: a single-column cell overwriting a single-column cell
+        // neither sits on nor leaves behind any wide-glyph continuation.
+        if matches!(cell.occupancy(), CellOccupancy::Single)
+            && let Some(slot) = row.get_mut(x)
+            && matches!(slot.occupancy(), CellOccupancy::Single)
+        {
+            if slot != cell {
+                slot.clone_from(cell);
+                return true;
+            }
+            return false;
+        }
         let Some(head) = row.get(..=x).filter(|_| !cell.is_continuation()) else {
             return false;
         };
@@ -557,9 +572,15 @@ mod tests {
                 .with(StyleFlags::BOLD),
         );
         grid.set_cell((1, 0), &cell);
+        assert!(!grid.set_cell((3, 0), &cell));
+        assert!(!grid.set_cell((0, 2), &cell));
         assert!(!grid.set_cell((99, 99), &cell));
         assert_eq!(grid.cell((1, 0)).unwrap(), &cell);
         assert_eq!(grid.cell((0, 0)).unwrap(), &TerminalCell::EMPTY);
+        for empty in [TerminalGrid::new((0, 2)), TerminalGrid::new((2, 0))] {
+            let mut empty = empty;
+            assert!(!empty.set_cell((0, 0), &cell));
+        }
     }
 
     #[test]

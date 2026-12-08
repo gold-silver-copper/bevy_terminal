@@ -1598,12 +1598,12 @@ fn grid_and_scale_helpers() {
 #[test]
 fn stats_count_paint_passes_and_batches_split_on_blending() {
     let mut app = text_app();
-    let entity = app.world_mut().spawn(TerminalGrid::new((4, 1))).id();
+    let entity = app.world_mut().spawn(TerminalGrid::new((4, 2))).id();
     for _ in 0..4 {
         app.update();
     }
     drain_pending(&mut app);
-    let mut blocks = TerminalGrid::new((4, 1));
+    let mut blocks = TerminalGrid::new((4, 2));
     blocks.set_cursor_visible(false);
     blocks.set_cell((0, 0), &TerminalCell::new("█"));
     app.world_mut().entity_mut(entity).insert(blocks);
@@ -3767,4 +3767,113 @@ fn a_font_swapped_while_too_large_is_shaped_once_the_terminal_fits() {
     assert!(matches!(status(&app), TerminalStatus::Ready(_)));
     let stats = app.world().get::<TerminalStats>(entity).unwrap();
     assert_eq!(stats.shape_misses, 3, "`t`, `e` and `s` are shaped anew");
+}
+
+/// Editing every row of an acknowledged grid promotes the update to a full
+/// scene (`LoadOp::Clear` + vertical background merging), while editing a
+/// proper subset stays partial.
+#[test]
+fn all_rows_changed_promotes_to_full_scene() {
+    let mut app = text_app();
+    let mut terminal = TerminalGrid::new((4, 3));
+    terminal.set_cursor_visible(false);
+    let entity = app.world_mut().spawn(terminal).id();
+    for _ in 0..3 {
+        app.update();
+    }
+    drain_pending(&mut app);
+
+    // Editing one row of three stays a partial repaint.
+    grid(&mut app, entity).set_cell((0, 0), &TerminalCell::new("A"));
+    app.update();
+    let partial = queued(app.world(), entity).unwrap();
+    assert!(partial.clear.is_none());
+    drain_pending(&mut app);
+
+    // Editing every row promotes to a full repaint with hardware clear and
+    // merged vertical backgrounds.
+    let styled = TerminalCell::new("B")
+        .with_style(TerminalStyle::new().bg(crate::scene::TerminalColor::Rgb(20, 40, 80)));
+    for row in 0..3 {
+        grid(&mut app, entity).set_cell((0, row), &styled);
+    }
+    app.update();
+    let full = queued(app.world(), entity).unwrap();
+    assert!(full.clear.is_some());
+    let stats = *app.world().get::<TerminalStats>(entity).unwrap();
+    assert_eq!(stats.changed_rows, 3);
+    assert_eq!(
+        stats.solid_quads, 1,
+        "identical backgrounds merge into one vertical quad"
+    );
+
+    // A single-row grid editing its only row also promotes to a full repaint.
+    let mut one_row = TerminalGrid::new((4, 1));
+    one_row.set_cursor_visible(false);
+    one_row.set_cell((0, 0), &TerminalCell::new("█"));
+    let one_row_entity = app.world_mut().spawn(one_row).id();
+    for _ in 0..3 {
+        app.update();
+    }
+    drain_pending(&mut app);
+    grid(&mut app, one_row_entity).set_cell((1, 0), &TerminalCell::new("█"));
+    app.update();
+    let one_row_full = queued(app.world(), one_row_entity).unwrap();
+    assert!(one_row_full.clear.is_some());
+    let one_row_stats = *app.world().get::<TerminalStats>(one_row_entity).unwrap();
+    assert_eq!(one_row_stats.solid_quads, 0);
+    assert_eq!(one_row_stats.draw_batches, 1);
+}
+
+/// Zero-area shaped bitmaps (such as non-breaking spaces) emit no quad and do
+/// not fall back to Bevy's font atlas texture or split draw batches.
+#[test]
+fn zero_area_shaped_bitmaps_do_not_split_draw_batches() {
+    let mut app = text_app();
+    let font = app
+        .world_mut()
+        .resource_mut::<Assets<Font>>()
+        .add(Font::from_bytes(
+            include_bytes!("../../../assets/fonts/jetbrains-mono/JetBrainsMono-Regular.ttf")
+                .to_vec(),
+        ));
+    let mut terminal = TerminalGrid::new((3, 1));
+    terminal.set_cursor_visible(false);
+    terminal.set_cell((0, 0), &TerminalCell::new("A"));
+    terminal.set_cell((1, 0), &TerminalCell::new("\u{00a0}"));
+    terminal.set_cell((2, 0), &TerminalCell::new("B"));
+    let entity = app
+        .world_mut()
+        .spawn((
+            terminal,
+            TerminalRenderConfig {
+                font: super::super::FontFaces::regular(font),
+                sizing: TerminalSizing::Fixed {
+                    cell_size: Vec2::new(10.0, 20.0),
+                    font_size: 16.0,
+                },
+                ..default()
+            },
+        ))
+        .id();
+    for _ in 0..3 {
+        app.update();
+    }
+    let scene = queued(app.world(), entity).unwrap();
+    assert!(
+        scene
+            .batches
+            .iter()
+            .all(|batch| batch.texture == scene.atlas),
+        "zero-area glyph must not emit a non-atlas fallback batch: {:?}",
+        scene.batches.len()
+    );
+    assert_eq!(scene.instances.len(), 2);
+    assert_eq!(scene.batches.len(), 1);
+    let state = app.world().get::<BatchMainState>(entity).unwrap();
+    let nbsp = state
+        .shapes
+        .lookup_current(Face::Regular, "\u{00a0}", 1)
+        .expect("non-breaking space should be cached");
+    assert!(state.shapes.entries[nbsp].is_empty());
 }

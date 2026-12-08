@@ -1208,20 +1208,17 @@ fn sync_terminal(
             rows.retain(|row| *row < now.size.height);
             rows.sort_unstable();
             rows.dedup();
-            if rows.is_empty() {
-                retained.drawn = Some(now);
-                retained.blink = blink;
-                return Ok(None);
-            }
             // Extraction can be delayed while a newly created output or glyph atlas reaches the
             // render world. If a newer payload is already waiting in the main world, make its
             // replacement a complete image of the newest grid so rows changed by an intermediate
             // payload cannot be lost when that payload is superseded.
-            if submissions.all_drawn() {
-                Repaint::Rows(rows)
-            } else {
-                Repaint::Full
-            }
+            let Some(repaint) = Repaint::for_rows(rows, now.size.height, submissions.all_drawn())
+            else {
+                retained.drawn = Some(now);
+                retained.blink = blink;
+                return Ok(None);
+            };
+            repaint
         }
         _ => Repaint::Full,
     };
