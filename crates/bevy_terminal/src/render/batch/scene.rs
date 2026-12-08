@@ -1,6 +1,6 @@
 //! CPU scene construction, glyph fitting, and quad geometry.
 use super::super::{CursorStyle, pixel_rect};
-use super::quad::Ink;
+use super::quad::{ClipScale, Ink};
 use super::shaping::{
     CachedGlyph, Run, RunLayout, ShapeCaches, ShapeContext, UnifiedGlyphAtlas, cached_shape,
     is_powerline, is_symbol,
@@ -11,8 +11,9 @@ use super::{
     TerminalRenderConfig, TerminalStats, TextContext, terminal_pixel_size, visible_cursor,
 };
 use crate::grid::TerminalGrid;
-use crate::scene::{StyleFlags, TerminalCell};
+use crate::scene::{StyleFlags, TerminalCell, TerminalStyle};
 use bevy::prelude::*;
+use std::borrow::Cow;
 
 #[derive(Default)]
 pub(super) struct SceneScratch {
@@ -251,6 +252,7 @@ pub(super) fn build_scene(
     } = input;
     let full = matches!(repaint, Repaint::Full);
     let size = terminal_pixel_size(grid.size(), &raster).as_vec2();
+    let clip_scale = ClipScale::new(size);
     let height = grid.size().height;
     scratch.clear();
     // The probe records full scenes only.
@@ -286,6 +288,7 @@ pub(super) fn build_scene(
         palette,
         raster,
         size,
+        clip_scale,
         full,
         blink,
         shape: ShapeContext {
@@ -301,6 +304,7 @@ pub(super) fn build_scene(
         },
         styles: &mut *styles,
         styles_row: None,
+        styles_blinks: false,
         prev_runs,
         current_runs,
         #[cfg(test)]
@@ -337,11 +341,7 @@ pub(super) fn build_scene(
                     cell_height,
                 ))
             });
-        let blinks = painter
-            .styles
-            .iter()
-            .any(|style| style.any(StyleFlags::SLOW_BLINK | StyleFlags::RAPID_BLINK));
-        rows.set(row, row_reach, blinks);
+        rows.set(row, row_reach, painter.styles_blinks);
         mark_repaint(painting, row_reach.rows(row, height));
     }
     // Unchanged rows repainted because changed ink reaches or reached them.
@@ -382,7 +382,7 @@ pub(super) fn build_scene(
         Blend::Replace,
         background_rects
             .iter()
-            .map(|&(geometry, color)| QuadInstance::solid(geometry, color, size)),
+            .map(|&(geometry, color)| QuadInstance::solid_scaled(geometry, color, clip_scale)),
     );
     let background_quads = quads.instances.len();
 
@@ -414,13 +414,15 @@ pub(super) fn build_scene(
             };
             let mut push = |quad| quads.push(glyph.texture, Blend::Alpha, quad);
             match glyph.ink {
-                PlacedInk::Solid => push(QuadInstance::solid(piece, glyph.color, size)),
-                PlacedInk::Color => push(QuadInstance::glyph(
+                PlacedInk::Solid => {
+                    push(QuadInstance::solid_scaled(piece, glyph.color, clip_scale))
+                }
+                PlacedInk::Color => push(QuadInstance::glyph_scaled(
                     piece,
                     uv,
                     glyph.color,
                     Ink::Color,
-                    size,
+                    clip_scale,
                 )),
                 PlacedInk::Coverage => {
                     // Runs are sorted and disjoint: coverage starts at the
@@ -446,7 +448,13 @@ pub(super) fn build_scene(
                             clip_glyph_to_row(piece, uv, run)
                         };
                         if let Some((part, uv)) = part {
-                            push(QuadInstance::glyph(part, uv, glyph.color, ink, size));
+                            push(QuadInstance::glyph_scaled(
+                                part,
+                                uv,
+                                glyph.color,
+                                ink,
+                                clip_scale,
+                            ));
                         }
                     }
                 }
@@ -490,7 +498,7 @@ pub(super) fn build_scene(
         quads.push(
             primary_atlas,
             Blend::Alpha,
-            QuadInstance::solid(cursor, config.cursor.color, size),
+            QuadInstance::solid_scaled(cursor, config.cursor.color, clip_scale),
         );
     }
 
@@ -546,6 +554,7 @@ struct RowPainter<'a, 'w> {
     palette: &'a Palette,
     raster: RasterMetrics,
     size: Vec2,
+    clip_scale: ClipScale,
     full: bool,
     blink: BlinkPhases,
     /// Shapes the runs, with the configuration for them.
@@ -553,6 +562,8 @@ struct RowPainter<'a, 'w> {
     styles: &'a mut Vec<ResolvedStyle>,
     /// The row `styles` currently holds.
     styles_row: Option<u16>,
+    /// Whether the row `styles` currently holds contains blinking text.
+    styles_blinks: bool,
     /// The previous row's background runs, which a full scene's runs merge
     /// with, and the current row's.
     prev_runs: &'a mut Vec<usize>,
@@ -568,12 +579,21 @@ impl RowPainter<'_, '_> {
         }
         self.styles_row = Some(row);
         self.styles.clear();
-        self.styles.extend(
-            self.grid
-                .row(row)
-                .iter()
-                .map(|cell| ResolvedStyle::new(cell, self.palette)),
-        );
+        let mut blinks = false;
+        let mut prev: Option<(TerminalStyle, ResolvedStyle)> = None;
+        for cell in self.grid.row(row) {
+            let resolved = match prev {
+                Some((style, resolved)) if style == cell.style => resolved,
+                _ => {
+                    let resolved = ResolvedStyle::new(cell, self.palette);
+                    prev = Some((cell.style, resolved));
+                    resolved
+                }
+            };
+            blinks |= resolved.any(StyleFlags::SLOW_BLINK | StyleFlags::RAPID_BLINK);
+            self.styles.push(resolved);
+        }
+        self.styles_blinks = blinks;
     }
 
     /// Records the band clear (partial scenes) and background runs of `row`,
@@ -605,14 +625,15 @@ impl RowPainter<'_, '_> {
         let mut prev_runs = &self.prev_runs[..];
         let mut start = 0;
         for run in self.styles.chunk_by(|a, b| a.background == b.background) {
-            let Some(color) = run.first().map(|style| style.background) else {
+            let Some(first_style) = run.first() else {
                 continue;
             };
+            let color = first_style.background;
             let end = start + run.len();
             // Adjacent runs of equal luminance correct identically: merge them.
             let left = start as f32 * raster.cell_size.x;
             let right = end as f32 * raster.cell_size.x;
-            let run_luminance = luminance(color);
+            let run_luminance = first_style.background_luminance;
             match luminances.last_mut() {
                 Some(last) if last.luminance == run_luminance && last.right == left => {
                     last.right = right;
@@ -676,16 +697,27 @@ impl RowPainter<'_, '_> {
             }
             let cell_x = column as f32 * raster.cell_size.x;
             let cell_y = f32::from(row) * raster.cell_size.y;
-            // A wide cell is drawn as one cell spanning its columns.
-            let sprite_metrics = sprite::Metrics {
-                cell_width: raster.cell_size.x as u32 * width as u32,
-                cell_height: raster.cell_size.y as u32,
-                box_thickness: raster.box_thickness,
+            let ascii_byte = match *symbol.as_bytes() {
+                [byte] if byte < 0x80 => Some(byte),
+                _ => None,
             };
-            let sprite = sprite_codepoint(symbol);
-            if let Some([x0, y0, x1, y1]) =
-                sprite.and_then(|codepoint| sprite::solid_block(codepoint, sprite_metrics))
-            {
+            let sprite = if ascii_byte.is_some() {
+                None
+            } else {
+                sprite_codepoint(symbol)
+            };
+            // A wide cell is drawn as one cell spanning its columns.
+            let solid_block = sprite.and_then(|codepoint| {
+                sprite::solid_block(
+                    codepoint,
+                    sprite::Metrics {
+                        cell_width: raster.cell_size.x as u32 * width as u32,
+                        cell_height: raster.cell_size.y as u32,
+                        box_thickness: raster.box_thickness,
+                    },
+                )
+            });
+            if let Some([x0, y0, x1, y1]) = solid_block {
                 // Opaque single-rectangle block elements are Ghostty's sprite
                 // rectangles, drawn as solid quads in the glyphs' paint order
                 // (combined quadrants overlap at odd sizes, so they are drawn
@@ -708,25 +740,33 @@ impl RowPainter<'_, '_> {
             } else if symbol != " " && !symbol.is_empty() {
                 // Sprites span their cells, like Ghostty's `gridWidth`; other
                 // runs may use Ghostty's `constraintWidth`.
-                let sprite = sprite.is_some();
-                let columns = if sprite {
+                let is_sprite = sprite.is_some();
+                let columns = if ascii_byte.is_some() || is_sprite {
                     width
                 } else {
                     visual_columns(cells, column, width)
                 };
-                let shaped = cached_shape(
-                    &mut self.shape,
-                    Run {
-                        text: symbol,
-                        face: style.face(),
-                        columns: columns as u16,
-                    },
-                );
+                let face = style.face();
+                let shaped: Cow<'_, [CachedGlyph]> = if let Some(byte) = ascii_byte
+                    && columns == 1
+                    && let Some(glyphs) = self.shape.shapes.lookup_ascii(face, byte)
+                {
+                    Cow::Borrowed(glyphs)
+                } else {
+                    cached_shape(
+                        &mut self.shape,
+                        Run {
+                            text: symbol,
+                            face,
+                            columns: columns as u16,
+                        },
+                    )
+                };
                 // Sprites are drawn in cell pixels; text shares the centered
                 // baseline and keeps its bearings, pushed in only at the
                 // texture's edges.
                 let foreground = style.foreground;
-                let shift = if sprite {
+                let shift = if is_sprite {
                     Vec2::ZERO
                 } else {
                     Vec2::new(edge_shift(&shaped, cell_x, size.x), raster.glyph_offset)
@@ -747,7 +787,7 @@ impl RowPainter<'_, '_> {
                             row,
                             column: column as u16,
                             columns: columns as u16,
-                            sprite,
+                            sprite: is_sprite,
                             color: !glyph.alpha_mask,
                             texture: glyph.texture,
                             uv: glyph.uv,
@@ -785,11 +825,19 @@ impl RowPainter<'_, '_> {
                 };
                 if style.any(StyleFlags::UNDERLINED) {
                     let underline = line((raster.cell_size.y - 2.0 * thickness).max(0.0));
-                    decorations.push(QuadInstance::solid(underline, style.underline, size));
+                    decorations.push(QuadInstance::solid_scaled(
+                        underline,
+                        style.underline,
+                        self.clip_scale,
+                    ));
                 }
                 if style.any(StyleFlags::CROSSED_OUT) {
                     let strike = line(raster.cell_size.y * 0.55);
-                    decorations.push(QuadInstance::solid(strike, style.foreground, size));
+                    decorations.push(QuadInstance::solid_scaled(
+                        strike,
+                        style.foreground,
+                        self.clip_scale,
+                    ));
                 }
             }
             column += width;
@@ -851,6 +899,7 @@ pub(super) fn edge_shift(glyphs: &[CachedGlyph], x: f32, width: f32) -> f32 {
 }
 
 /// Linear luminance of a colour, as Ghostty computes it.
+#[cfg(test)]
 pub(super) fn luminance(color: impl Into<LinearRgba>) -> f32 {
     let linear = color.into();
     0.2126 * linear.red + 0.7152 * linear.green + 0.0722 * linear.blue
@@ -876,6 +925,7 @@ pub(super) fn clip_glyph_to_row(glyph: Rect, uv: Vec4, cell: Rect) -> Option<(Re
 }
 
 /// Rounds a rectangle's edges to whole pixels, as the GPU rasterizes them.
+#[cfg(test)]
 pub(super) fn snap_geometry(geometry: Rect) -> IRect {
     let left = super::metrics::snap(geometry.min.x);
     let top = super::metrics::snap(geometry.min.y);
@@ -886,6 +936,7 @@ pub(super) fn snap_geometry(geometry: Rect) -> IRect {
 
 /// A whole-pixel rectangle of a `target`-sized texture in clip space, as
 /// `[left, top, right, bottom]`.
+#[cfg(test)]
 pub(super) fn clip_rect(geometry: IRect, target: Vec2) -> Vec4 {
     let rect = geometry.as_rect();
     let left = rect.min.x / target.x * 2.0 - 1.0;
@@ -937,8 +988,26 @@ impl SceneQuads {
         blend: Blend,
         quads: impl IntoIterator<Item = QuadInstance>,
     ) {
-        for quad in quads {
-            self.push(texture, blend, quad);
+        let start = self.instances.len() as u32;
+        self.instances.extend(quads);
+        let count = self.instances.len() as u32 - start;
+        if count == 0 {
+            return;
+        }
+        match self.batches.last_mut() {
+            Some(batch)
+                if batch.texture == texture
+                    && batch.blend == blend
+                    && batch.start + batch.count == start =>
+            {
+                batch.count += count;
+            }
+            _ => self.batches.push(DrawBatch {
+                texture,
+                start,
+                count,
+                blend,
+            }),
         }
     }
 }

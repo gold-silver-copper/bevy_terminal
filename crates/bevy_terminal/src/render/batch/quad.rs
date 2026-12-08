@@ -1,7 +1,38 @@
 //! GPU quad instances and the only ways to build them.
 
-use super::scene::{clip_rect, snap_geometry};
+use super::metrics::snap;
 use bevy::prelude::*;
+
+/// Precomputed reciprocal target scale (`2 / width`, `2 / height`) for
+/// converting snapped pixel rectangles to clip space without per-quad
+/// divisions.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct ClipScale {
+    inv: Vec2,
+}
+
+impl ClipScale {
+    #[inline]
+    pub(super) fn new(target: Vec2) -> Self {
+        Self {
+            inv: Vec2::new(2.0 / target.x, 2.0 / target.y),
+        }
+    }
+
+    #[inline]
+    fn clip(self, geometry: Rect) -> [f32; 4] {
+        let left = snap(geometry.min.x);
+        let top = snap(geometry.min.y);
+        let right = snap(geometry.max.x).max(left);
+        let bottom = snap(geometry.max.y).max(top);
+        [
+            left.mul_add(self.inv.x, -1.0),
+            1.0 - top * self.inv.y,
+            right.mul_add(self.inv.x, -1.0),
+            1.0 - bottom * self.inv.y,
+        ]
+    }
+}
 
 /// One quad as the shader reads it (`batch.wgsl`'s `VertexInput`): 52
 /// tightly packed bytes, uploaded as they are.
@@ -43,25 +74,30 @@ impl QuadInstance {
         [r0, r1, r2, r3, u0, u1, u2, u3, c0, c1, c2, c3, bg]
     }
 
-    /// A solid rectangle of `color`, snapped to whole pixels of a
-    /// `target`-sized texture.
-    pub(super) fn solid(geometry: Rect, color: impl Into<LinearRgba>, target: Vec2) -> Self {
+    /// A solid rectangle of `color`, snapped to whole pixels using `scale`.
+    #[inline]
+    pub(super) fn solid_scaled(
+        geometry: Rect,
+        color: impl Into<LinearRgba>,
+        scale: ClipScale,
+    ) -> Self {
         Self {
-            rect: clip_rect(snap_geometry(geometry), target).to_array(),
+            rect: scale.clip(geometry),
             uv: [0.0, 0.0, 0.0, -1.0],
             color: color.into().to_f32_array(),
             background: -1.0,
         }
     }
 
-    /// Atlas texels `uv` drawn over `geometry`, snapped to whole pixels of a
-    /// `target`-sized texture.
-    pub(super) fn glyph(
+    /// Atlas texels `uv` drawn over `geometry`, snapped to whole pixels using
+    /// `scale`.
+    #[inline]
+    pub(super) fn glyph_scaled(
         geometry: Rect,
         uv: Vec4,
         color: impl Into<LinearRgba>,
         ink: Ink,
-        target: Vec2,
+        scale: ClipScale,
     ) -> Self {
         let mut color = color.into().to_f32_array();
         let background = match ink {
@@ -72,7 +108,7 @@ impl QuadInstance {
             }
         };
         Self {
-            rect: clip_rect(snap_geometry(geometry), target).to_array(),
+            rect: scale.clip(geometry),
             uv: uv.to_array(),
             color,
             background,
