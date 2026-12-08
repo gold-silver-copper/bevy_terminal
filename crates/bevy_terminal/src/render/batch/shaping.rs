@@ -1022,10 +1022,33 @@ pub(super) fn cached_shape<'s>(
         return Cow::Borrowed(&[]);
     };
     let (translate, stretch) = (fitted.translate, fitted.stretch);
+    let fail = |cx: &mut TextContext<'_>| -> Cow<'static, [CachedGlyph]> {
+        cx.failure
+            .get_or_insert_with(|| ShapingFailure::AtlasUnavailable {
+                fonts: Box::new(config.font.clone()),
+            });
+        Cow::Borrowed(&[])
+    };
+    let stretch_finite = match stretch {
+        None => true,
+        Some(Stretch { factors, measured }) => {
+            factors.is_finite() && measured.min.is_finite() && measured.max.is_finite()
+        }
+    };
+    if !(translate.is_finite() && stretch_finite) {
+        return fail(cx);
+    }
     let mut cached = Vec::with_capacity(fitted.run.glyphs.len());
     for glyph in fitted.run.glyphs {
         let bitmap = glyph_rect(&glyph);
         let atlas_rect = glyph.atlas_info.rect;
+        if !(bitmap.min.is_finite()
+            && bitmap.max.is_finite()
+            && atlas_rect.min.is_finite()
+            && atlas_rect.max.is_finite())
+        {
+            return fail(cx);
+        }
         // The part of Bevy's atlas drawn, the box it is drawn in, and how
         // much wider that box is.
         let (rect, offset, size, widen) = match stretch {
@@ -1059,11 +1082,7 @@ pub(super) fn cached_shape<'s>(
             .filter(|_| offset.is_finite() && size.is_finite() && widen.is_finite())
             .and_then(|image| Some((image, texel_rect(rect, image.size())?)));
         let Some((image, rect)) = found else {
-            cx.failure
-                .get_or_insert_with(|| ShapingFailure::AtlasUnavailable {
-                    fonts: Box::new(config.font.clone()),
-                });
-            return Cow::Borrowed(&[]);
+            return fail(cx);
         };
         // Zero-area bitmaps (e.g. spaces or invisible glyphs from Bevy's
         // shaper) draw nothing; skipping them avoids falling back to Bevy's
@@ -1623,8 +1642,12 @@ mod tests {
         assert!(shapes.lookup(style, "second-0", 1).is_none());
     }
 
-    #[test]
-    fn nonfinite_placement_fails_uncached_and_zero_area_skips_cleanly() {
+    fn with_font_layout(
+        bytes: &[u8],
+        cell_size: Vec2,
+        font_size: f32,
+        test: impl FnOnce(RunLayout<'_>, &mut TextContext<'_>),
+    ) {
         use super::super::metrics::{initial, refine_metrics};
         use super::super::{TerminalPlugin, TextResources};
         use crate::render::{FontFaces, TerminalSizing};
@@ -1640,18 +1663,15 @@ mod tests {
         let font = app
             .world_mut()
             .resource_mut::<Assets<Font>>()
-            .add(Font::from_bytes(
-                include_bytes!("../../../assets/fonts/jetbrains-mono/JetBrainsMono-Regular.ttf")
-                    .to_vec(),
-            ));
+            .add(Font::from_bytes(bytes.to_vec()));
         for _ in 0..3 {
             app.update();
         }
         let config = TerminalRenderConfig {
             font: FontFaces::regular(font),
             sizing: TerminalSizing::Fixed {
-                cell_size: Vec2::new(10.0, 20.0),
-                font_size: 16.0,
+                cell_size,
+                font_size,
             },
             ..default()
         };
@@ -1665,74 +1685,170 @@ mod tests {
             raster,
             viewport: Vec2::splat(4096.0),
         };
-        let run = Run {
-            text: "A",
-            face: Face::Regular,
-            columns: 1,
-        };
-        // Prewarm Bevy's font atlas with `A`, then corrupt its placement offset.
-        assert!(shape_run(run.text, run.face, layout, &mut cx).is_some());
-        let mut saved = Vec::new();
-        for atlases in cx.font_atlas_set.values_mut() {
-            for atlas in atlases.iter_mut() {
-                for loc in atlas.glyph_to_atlas_index.values_mut() {
-                    saved.push(loc.offset);
-                    loc.offset.x = f32::INFINITY;
-                }
-            }
-        }
-        assert!(!saved.is_empty());
+        test(layout, &mut cx);
+    }
 
-        let (mut shapes, mut atlas) = (ShapeCaches::default(), UnifiedGlyphAtlas::default());
-        let mut stats = TerminalStats::default();
-        let mut context = ShapeContext {
-            layout,
-            cx: &mut cx,
-            shapes: &mut shapes,
-            atlas: &mut atlas,
-            stats: &mut stats,
-        };
-        assert!(cached_shape(&mut context, run).is_empty());
-        assert!(
-            matches!(
-                context.cx.failure,
-                Some(ShapingFailure::AtlasUnavailable { .. })
-            ),
-            "non-finite placement must report failure instead of skipping silently"
+    #[test]
+    fn nonfinite_placement_fails_uncached_and_zero_area_skips_cleanly() {
+        with_font_layout(
+            include_bytes!("../../../assets/fonts/jetbrains-mono/JetBrainsMono-Regular.ttf"),
+            Vec2::new(10.0, 20.0),
+            16.0,
+            |layout, cx| {
+                let run = Run {
+                    text: "A",
+                    face: Face::Regular,
+                    columns: 1,
+                };
+                // Prewarm Bevy's font atlas with `A`, then corrupt its placement offset.
+                assert!(shape_run(run.text, run.face, layout, cx).is_some());
+                let mut saved = Vec::new();
+                for atlases in cx.font_atlas_set.values_mut() {
+                    for atlas in atlases.iter_mut() {
+                        for loc in atlas.glyph_to_atlas_index.values_mut() {
+                            saved.push(loc.offset);
+                            loc.offset.x = f32::INFINITY;
+                        }
+                    }
+                }
+                assert!(!saved.is_empty());
+
+                let (mut shapes, mut atlas) =
+                    (ShapeCaches::default(), UnifiedGlyphAtlas::default());
+                let mut stats = TerminalStats::default();
+                let mut context = ShapeContext {
+                    layout,
+                    cx,
+                    shapes: &mut shapes,
+                    atlas: &mut atlas,
+                    stats: &mut stats,
+                };
+                assert!(cached_shape(&mut context, run).is_empty());
+                assert!(
+                    matches!(
+                        context.cx.failure,
+                        Some(ShapingFailure::AtlasUnavailable { .. })
+                    ),
+                    "non-finite placement must report failure instead of skipping silently"
+                );
+                assert_eq!(
+                    context.shapes.lookup(run.face, run.text, 1),
+                    None,
+                    "failed non-finite glyph must not poison the shape cache as blank"
+                );
+
+                // Restoring the offset and clearing the failure lets `A` shape normally.
+                let mut restore = saved.into_iter();
+                for atlases in context.cx.font_atlas_set.values_mut() {
+                    for atlas in atlases.iter_mut() {
+                        for loc in atlas.glyph_to_atlas_index.values_mut() {
+                            loc.offset = restore.next().unwrap();
+                        }
+                    }
+                }
+                context.cx.failure = None;
+                assert!(!cached_shape(&mut context, run).is_empty());
+                assert!(context.shapes.lookup(run.face, run.text, 1).is_some());
+
+                // Injecting a valid 0×1 atlas rectangle skips the zero-area bitmap
+                // cleanly, caching an empty entry with no failure or atlas upload.
+                for atlases in context.cx.font_atlas_set.values_mut() {
+                    for atlas in atlases.iter_mut() {
+                        for loc in atlas.glyph_to_atlas_index.values() {
+                            atlas.texture_atlas.textures[loc.glyph_index] = URect::new(0, 0, 0, 1);
+                        }
+                    }
+                }
+                context.shapes.clear();
+                context.atlas.clear();
+                assert!(cached_shape(&mut context, run).is_empty());
+                assert!(context.cx.failure.is_none());
+                assert!(context.atlas.uploads.is_empty());
+                assert!(context.shapes.lookup(run.face, run.text, 1).is_some());
+            },
         );
-        assert_eq!(
-            context.shapes.lookup(run.face, run.text, 1),
-            None,
-            "failed non-finite glyph must not poison the shape cache as blank"
+    }
+
+    #[test]
+    fn nonfinite_stretched_placement_fails_without_caching_blank() {
+        with_font_layout(
+            include_bytes!("../../../assets/fonts/fidelity/FidelityNerdSymbols.ttf"),
+            Vec2::new(11.0, 22.0),
+            20.0,
+            |layout, cx| {
+                let run = Run {
+                    text: "\u{e0c0}0",
+                    face: Face::Regular,
+                    columns: 1,
+                };
+                // Prewarm both glyphs and confirm the run takes the Stretch branch.
+                let shaped = shape_run(run.text, run.face, layout, cx).unwrap();
+                assert_eq!(shaped.glyphs.len(), 2);
+                let translate = Vec2::new(0.0, layout.raster.baseline - shaped.baseline);
+                let fitted = fit_run(run, layout, cx, shaped, translate).unwrap();
+                assert!(fitted.stretch.is_some(), "flame must exercise Stretch path");
+
+                // Leave the flame intact and corrupt only the second glyph (`0`) to a
+                // 0×1 atlas rect with +Inf placement offset so Stretch crop collapses
+                // unless non-finite geometry is rejected before `crop.is_empty()`.
+                let target_rect = fitted.run.glyphs[1].atlas_info.rect.as_urect();
+                let mut saved = None;
+                for atlases in cx.font_atlas_set.values_mut() {
+                    for atlas in atlases.iter_mut() {
+                        for loc in atlas.glyph_to_atlas_index.values_mut() {
+                            if atlas.texture_atlas.textures[loc.glyph_index] == target_rect {
+                                saved = Some((
+                                    loc.offset,
+                                    atlas.texture_atlas.textures[loc.glyph_index],
+                                ));
+                                loc.offset.x = f32::INFINITY;
+                                atlas.texture_atlas.textures[loc.glyph_index] =
+                                    URect::new(0, 0, 0, 1);
+                            }
+                        }
+                    }
+                }
+                let (saved_offset, saved_rect) = saved.expect("second glyph in font atlas");
+
+                let (mut shapes, mut atlas) =
+                    (ShapeCaches::default(), UnifiedGlyphAtlas::default());
+                let mut stats = TerminalStats::default();
+                let mut context = ShapeContext {
+                    layout,
+                    cx,
+                    shapes: &mut shapes,
+                    atlas: &mut atlas,
+                    stats: &mut stats,
+                };
+                assert!(cached_shape(&mut context, run).is_empty());
+                assert!(
+                    matches!(
+                        context.cx.failure,
+                        Some(ShapingFailure::AtlasUnavailable { .. })
+                    ),
+                    "non-finite stretched placement must fail closed"
+                );
+                assert_eq!(
+                    context.shapes.lookup(run.face, run.text, 1),
+                    None,
+                    "failed stretched run must not cache partial or blank glyphs"
+                );
+
+                // Restoring the second glyph and clearing failure recovers both glyphs.
+                for atlases in context.cx.font_atlas_set.values_mut() {
+                    for atlas in atlases.iter_mut() {
+                        for loc in atlas.glyph_to_atlas_index.values_mut() {
+                            if loc.offset.x.is_infinite() {
+                                loc.offset = saved_offset;
+                                atlas.texture_atlas.textures[loc.glyph_index] = saved_rect;
+                            }
+                        }
+                    }
+                }
+                context.cx.failure = None;
+                assert_eq!(cached_shape(&mut context, run).len(), 2);
+                assert!(context.shapes.lookup(run.face, run.text, 1).is_some());
+            },
         );
-
-        // Restoring the offset and clearing the failure lets `A` shape normally.
-        let mut restore = saved.into_iter();
-        for atlases in context.cx.font_atlas_set.values_mut() {
-            for atlas in atlases.iter_mut() {
-                for loc in atlas.glyph_to_atlas_index.values_mut() {
-                    loc.offset = restore.next().unwrap();
-                }
-            }
-        }
-        context.cx.failure = None;
-        assert!(!cached_shape(&mut context, run).is_empty());
-        assert!(context.shapes.lookup(run.face, run.text, 1).is_some());
-
-        // Injecting a valid 0×1 atlas rectangle skips the zero-area bitmap
-        // cleanly, caching an empty entry with no failure or atlas upload.
-        for atlases in context.cx.font_atlas_set.values_mut() {
-            for atlas in atlases.iter_mut() {
-                for loc in atlas.glyph_to_atlas_index.values() {
-                    atlas.texture_atlas.textures[loc.glyph_index] = URect::new(0, 0, 0, 1);
-                }
-            }
-        }
-        context.shapes.clear();
-        context.atlas.clear();
-        assert!(cached_shape(&mut context, run).is_empty());
-        assert!(context.cx.failure.is_none());
-        assert!(context.atlas.uploads.is_empty());
-        assert!(context.shapes.lookup(run.face, run.text, 1).is_some());
     }
 }
