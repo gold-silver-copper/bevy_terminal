@@ -285,7 +285,17 @@ fn translate_cell(cell: &Cell) -> TerminalCell {
         underline: translate_color(cell.underline_color),
         flags: translate_modifier(cell.modifier),
     };
-    let symbol = printable(cell.symbol());
+    let raw = cell.symbol();
+    if let [byte] = *raw.as_bytes()
+        && (0x20..0x7f).contains(&byte)
+    {
+        let width = match cell.diff_option {
+            CellDiffOption::ForcedWidth(width) => width.get(),
+            CellDiffOption::None | CellDiffOption::Skip | CellDiffOption::AlwaysUpdate => 1,
+        };
+        return TerminalCell::wide(raw, width).with_style(style);
+    }
+    let symbol = printable(raw);
     let width = match cell.diff_option {
         CellDiffOption::ForcedWidth(width) => width.get(),
         CellDiffOption::None | CellDiffOption::Skip | CellDiffOption::AlwaysUpdate => {
