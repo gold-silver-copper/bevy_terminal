@@ -1050,11 +1050,13 @@ pub(super) fn cached_shape<'s>(
                 )
             }
         };
-        // A missing atlas, or texels outside it, cannot be drawn.
+        // A missing atlas, texels outside it, or non-finite placement cannot
+        // be drawn or cached.
         let texture = glyph.atlas_info.texture;
         let found = cx
             .images
             .get(texture)
+            .filter(|_| offset.is_finite() && size.is_finite() && widen.is_finite())
             .and_then(|image| Some((image, texel_rect(rect, image.size())?)));
         let Some((image, rect)) = found else {
             cx.failure
@@ -1063,10 +1065,10 @@ pub(super) fn cached_shape<'s>(
                 });
             return Cow::Borrowed(&[]);
         };
-        // Zero-area or non-finite bitmaps (e.g. spaces or invisible glyphs
-        // from Bevy's shaper) draw nothing; skipping them avoids falling back
-        // to Bevy's atlas texture and splitting draw batches.
-        if !has_drawable_area(rect, size) {
+        // Zero-area bitmaps (e.g. spaces or invisible glyphs from Bevy's
+        // shaper) draw nothing; skipping them avoids falling back to Bevy's
+        // atlas texture and splitting draw batches.
+        if rect.is_empty() || size.x <= 0.0 || size.y <= 0.0 {
             continue;
         }
         let source = SourceGlyph { texture, rect };
@@ -1091,11 +1093,6 @@ pub(super) fn cached_shape<'s>(
         });
     }
     shapes.insert(face, text, columns, cached)
-}
-
-/// Whether a glyph's atlas texels and target quad have positive, finite area.
-fn has_drawable_area(rect: URect, size: Vec2) -> bool {
-    !rect.is_empty() && size.is_finite() && size.x > 0.0 && size.y > 0.0
 }
 
 #[cfg(test)]
@@ -1627,23 +1624,115 @@ mod tests {
     }
 
     #[test]
-    fn drawable_area_rejects_empty_and_non_finite_boxes() {
-        let non_empty = URect::new(0, 0, 1, 1);
-        assert!(has_drawable_area(non_empty, Vec2::ONE));
-        for rect in [URect::EMPTY, URect::new(2, 0, 2, 4), URect::new(0, 2, 4, 2)] {
-            assert!(!has_drawable_area(rect, Vec2::ONE), "{rect:?}");
+    fn nonfinite_placement_fails_uncached_and_zero_area_skips_cleanly() {
+        use super::super::metrics::{initial, refine_metrics};
+        use super::super::{TerminalPlugin, TextResources};
+        use crate::render::{FontFaces, TerminalSizing};
+        use bevy::ecs::system::SystemState;
+        let mut app = App::new();
+        app.add_plugins((
+            MinimalPlugins,
+            bevy::asset::AssetPlugin::default(),
+            bevy::text::TextPlugin,
+            TerminalPlugin,
+        ))
+        .init_asset::<Image>();
+        let font = app
+            .world_mut()
+            .resource_mut::<Assets<Font>>()
+            .add(Font::from_bytes(
+                include_bytes!("../../../assets/fonts/jetbrains-mono/JetBrainsMono-Regular.ttf")
+                    .to_vec(),
+            ));
+        for _ in 0..3 {
+            app.update();
         }
-        for size in [
-            Vec2::ZERO,
-            Vec2::new(-0.0, 1.0),
-            Vec2::new(-1.0, 1.0),
-            Vec2::new(1.0, 0.0),
-            Vec2::new(f32::NAN, 1.0),
-            Vec2::new(1.0, f32::NAN),
-            Vec2::new(f32::INFINITY, 1.0),
-            Vec2::new(1.0, f32::NEG_INFINITY),
-        ] {
-            assert!(!has_drawable_area(non_empty, size), "{size:?}");
+        let config = TerminalRenderConfig {
+            font: FontFaces::regular(font),
+            sizing: TerminalSizing::Fixed {
+                cell_size: Vec2::new(10.0, 20.0),
+                font_size: 16.0,
+            },
+            ..default()
+        };
+        let mut resources = SystemState::<TextResources>::new(app.world_mut());
+        let mut text = resources.get_mut(app.world_mut()).unwrap();
+        let mut cx = text.context();
+        let (requested, line_height) = initial(&config, 38.4);
+        let raster = refine_metrics(&config, line_height, requested, &mut cx);
+        let layout = RunLayout {
+            config: &config,
+            raster,
+            viewport: Vec2::splat(4096.0),
+        };
+        let run = Run {
+            text: "A",
+            face: Face::Regular,
+            columns: 1,
+        };
+        // Prewarm Bevy's font atlas with `A`, then corrupt its placement offset.
+        assert!(shape_run(run.text, run.face, layout, &mut cx).is_some());
+        let mut saved = Vec::new();
+        for atlases in cx.font_atlas_set.values_mut() {
+            for atlas in atlases.iter_mut() {
+                for loc in atlas.glyph_to_atlas_index.values_mut() {
+                    saved.push(loc.offset);
+                    loc.offset.x = f32::INFINITY;
+                }
+            }
         }
+        assert!(!saved.is_empty());
+
+        let (mut shapes, mut atlas) = (ShapeCaches::default(), UnifiedGlyphAtlas::default());
+        let mut stats = TerminalStats::default();
+        let mut context = ShapeContext {
+            layout,
+            cx: &mut cx,
+            shapes: &mut shapes,
+            atlas: &mut atlas,
+            stats: &mut stats,
+        };
+        assert!(cached_shape(&mut context, run).is_empty());
+        assert!(
+            matches!(
+                context.cx.failure,
+                Some(ShapingFailure::AtlasUnavailable { .. })
+            ),
+            "non-finite placement must report failure instead of skipping silently"
+        );
+        assert_eq!(
+            context.shapes.lookup(run.face, run.text, 1),
+            None,
+            "failed non-finite glyph must not poison the shape cache as blank"
+        );
+
+        // Restoring the offset and clearing the failure lets `A` shape normally.
+        let mut restore = saved.into_iter();
+        for atlases in context.cx.font_atlas_set.values_mut() {
+            for atlas in atlases.iter_mut() {
+                for loc in atlas.glyph_to_atlas_index.values_mut() {
+                    loc.offset = restore.next().unwrap();
+                }
+            }
+        }
+        context.cx.failure = None;
+        assert!(!cached_shape(&mut context, run).is_empty());
+        assert!(context.shapes.lookup(run.face, run.text, 1).is_some());
+
+        // Injecting a valid 0×1 atlas rectangle skips the zero-area bitmap
+        // cleanly, caching an empty entry with no failure or atlas upload.
+        for atlases in context.cx.font_atlas_set.values_mut() {
+            for atlas in atlases.iter_mut() {
+                for loc in atlas.glyph_to_atlas_index.values() {
+                    atlas.texture_atlas.textures[loc.glyph_index] = URect::new(0, 0, 0, 1);
+                }
+            }
+        }
+        context.shapes.clear();
+        context.atlas.clear();
+        assert!(cached_shape(&mut context, run).is_empty());
+        assert!(context.cx.failure.is_none());
+        assert!(context.atlas.uploads.is_empty());
+        assert!(context.shapes.lookup(run.face, run.text, 1).is_some());
     }
 }

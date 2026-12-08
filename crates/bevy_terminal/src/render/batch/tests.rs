@@ -3830,15 +3830,13 @@ fn all_rows_changed_promotes_to_full_scene() {
 #[test]
 fn zero_area_shaped_bitmaps_do_not_split_draw_batches() {
     let mut app = text_app();
-    let bytes = std::fs::read(format!(
-        "{}/assets/fonts/jetbrains-mono/JetBrainsMono-Regular.ttf",
-        env!("CARGO_MANIFEST_DIR")
-    ))
-    .unwrap();
     let font = app
         .world_mut()
         .resource_mut::<Assets<Font>>()
-        .add(Font::from_bytes(bytes));
+        .add(Font::from_bytes(
+            include_bytes!("../../../assets/fonts/jetbrains-mono/JetBrainsMono-Regular.ttf")
+                .to_vec(),
+        ));
     let mut terminal = TerminalGrid::new((3, 1));
     terminal.set_cursor_visible(false);
     terminal.set_cell((0, 0), &TerminalCell::new("A"));
