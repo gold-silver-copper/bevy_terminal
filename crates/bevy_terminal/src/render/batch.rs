@@ -1208,27 +1208,17 @@ fn sync_terminal(
             rows.retain(|row| *row < now.size.height);
             rows.sort_unstable();
             rows.dedup();
-            if rows.is_empty() {
-                retained.drawn = Some(now);
-                retained.blink = blink;
-                return Ok(None);
-            }
             // Extraction can be delayed while a newly created output or glyph atlas reaches the
             // render world. If a newer payload is already waiting in the main world, make its
             // replacement a complete image of the newest grid so rows changed by an intermediate
             // payload cannot be lost when that payload is superseded.
-            //
-            // On multi-row grids where every row changed, a full scene clears in hardware
-            // (`LoadOp::Clear`) instead of emitting per-row clear quads and merges vertical
-            // background runs. Single-row grids stay partial since a single band clear costs the
-            // same and preserves the single-row partial-repaint contract.
-            if submissions.all_drawn()
-                && (rows.len() < usize::from(now.size.height) || now.size.height <= 1)
-            {
-                Repaint::Rows(rows)
-            } else {
-                Repaint::Full
-            }
+            let Some(repaint) = Repaint::for_rows(rows, now.size.height, submissions.all_drawn())
+            else {
+                retained.drawn = Some(now);
+                retained.blink = blink;
+                return Ok(None);
+            };
+            repaint
         }
         _ => Repaint::Full,
     };

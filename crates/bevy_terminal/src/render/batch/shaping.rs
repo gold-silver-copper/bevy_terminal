@@ -1063,10 +1063,10 @@ pub(super) fn cached_shape<'s>(
                 });
             return Cow::Borrowed(&[]);
         };
-        // Zero-area bitmaps (e.g. spaces or invisible glyphs from Bevy's
-        // shaper) draw nothing; skipping them avoids falling back to Bevy's
-        // atlas texture and splitting draw batches.
-        if rect.is_empty() || !(size.x > 0.0 && size.y > 0.0) {
+        // Zero-area or non-finite bitmaps (e.g. spaces or invisible glyphs
+        // from Bevy's shaper) draw nothing; skipping them avoids falling back
+        // to Bevy's atlas texture and splitting draw batches.
+        if !has_drawable_area(rect, size) {
             continue;
         }
         let source = SourceGlyph { texture, rect };
@@ -1091,6 +1091,11 @@ pub(super) fn cached_shape<'s>(
         });
     }
     shapes.insert(face, text, columns, cached)
+}
+
+/// Whether a glyph's atlas texels and target quad have positive, finite area.
+fn has_drawable_area(rect: URect, size: Vec2) -> bool {
+    !rect.is_empty() && size.is_finite() && size.x > 0.0 && size.y > 0.0
 }
 
 #[cfg(test)]
@@ -1619,5 +1624,26 @@ mod tests {
         );
         shapes.clear();
         assert!(shapes.lookup(style, "second-0", 1).is_none());
+    }
+
+    #[test]
+    fn drawable_area_rejects_empty_and_non_finite_boxes() {
+        let non_empty = URect::new(0, 0, 1, 1);
+        assert!(has_drawable_area(non_empty, Vec2::ONE));
+        for rect in [URect::EMPTY, URect::new(2, 0, 2, 4), URect::new(0, 2, 4, 2)] {
+            assert!(!has_drawable_area(rect, Vec2::ONE), "{rect:?}");
+        }
+        for size in [
+            Vec2::ZERO,
+            Vec2::new(-0.0, 1.0),
+            Vec2::new(-1.0, 1.0),
+            Vec2::new(1.0, 0.0),
+            Vec2::new(f32::NAN, 1.0),
+            Vec2::new(1.0, f32::NAN),
+            Vec2::new(f32::INFINITY, 1.0),
+            Vec2::new(1.0, f32::NEG_INFINITY),
+        ] {
+            assert!(!has_drawable_area(non_empty, size), "{size:?}");
+        }
     }
 }

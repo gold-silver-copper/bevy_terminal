@@ -532,12 +532,31 @@ pub(super) struct SceneInput<'a> {
 }
 
 /// The rows a scene repaints.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(super) enum Repaint<'a> {
     /// Every row, on a cleared texture.
     Full,
     /// These rows (and those their ink reaches), over what is drawn.
     Rows(&'a [u16]),
+}
+
+impl<'a> Repaint<'a> {
+    /// Chooses the repaint for sorted, deduplicated in-bounds changed `rows`
+    /// on a grid of `height` rows.
+    ///
+    /// Empty changes need no scene. A proper subset of rows on an acknowledged
+    /// target stays partial; changing every row (or replacing an undrawn
+    /// submission) promotes to [`Self::Full`] so the render pass clears in
+    /// hardware and merges vertical backgrounds.
+    pub(super) fn for_rows(rows: &'a [u16], height: u16, all_drawn: bool) -> Option<Self> {
+        if rows.is_empty() {
+            None
+        } else if all_drawn && rows.len() < usize::from(height) {
+            Some(Self::Rows(rows))
+        } else {
+            Some(Self::Full)
+        }
+    }
 }
 
 /// Lays out the rows of one scene.
@@ -1012,4 +1031,21 @@ fn empty_eighth_blocks_keep_background_and_decorations_without_shaping() {
             );
         }
     }
+}
+
+#[cfg(test)]
+#[test]
+fn repaint_for_rows_promotes_unless_acknowledged_proper_subset() {
+    for all_drawn in [false, true] {
+        for height in [0, 1, 2] {
+            assert_eq!(Repaint::for_rows(&[], height, all_drawn), None);
+        }
+        assert_eq!(Repaint::for_rows(&[0], 1, all_drawn), Some(Repaint::Full));
+        assert_eq!(
+            Repaint::for_rows(&[0, 1], 2, all_drawn),
+            Some(Repaint::Full)
+        );
+    }
+    assert_eq!(Repaint::for_rows(&[0], 2, true), Some(Repaint::Rows(&[0])));
+    assert_eq!(Repaint::for_rows(&[0], 2, false), Some(Repaint::Full));
 }

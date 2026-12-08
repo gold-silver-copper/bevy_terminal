@@ -328,11 +328,11 @@ impl TerminalGrid {
     fn write(&mut self, position: CellPosition, cell: &TerminalCell) -> bool {
         let x = usize::from(position.x);
         let width = usize::from(self.size.width);
-        if width == 0 || x >= width || position.y >= self.size.height {
-            return false;
-        }
-        let row_start = usize::from(position.y) * width;
-        let Some(row) = self.cells.get_mut(row_start..row_start + width) else {
+        let Some(row) = usize::from(position.y)
+            .checked_mul(width)
+            .and_then(|start| Some(start..start.checked_add(width)?))
+            .and_then(|range| self.cells.get_mut(range))
+        else {
             return false;
         };
         // Fast path: a single-column cell overwriting a single-column cell
@@ -572,9 +572,15 @@ mod tests {
                 .with(StyleFlags::BOLD),
         );
         grid.set_cell((1, 0), &cell);
+        assert!(!grid.set_cell((3, 0), &cell));
+        assert!(!grid.set_cell((0, 2), &cell));
         assert!(!grid.set_cell((99, 99), &cell));
         assert_eq!(grid.cell((1, 0)).unwrap(), &cell);
         assert_eq!(grid.cell((0, 0)).unwrap(), &TerminalCell::EMPTY);
+        for empty in [TerminalGrid::new((0, 2)), TerminalGrid::new((2, 0))] {
+            let mut empty = empty;
+            assert!(!empty.set_cell((0, 0), &cell));
+        }
     }
 
     #[test]

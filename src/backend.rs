@@ -290,9 +290,7 @@ fn translate_cell(cell: &Cell) -> TerminalCell {
         CellDiffOption::None | CellDiffOption::Skip | CellDiffOption::AlwaysUpdate => None,
     };
     let raw = cell.symbol();
-    if let [byte] = *raw.as_bytes()
-        && (0x20..0x7f).contains(&byte)
-    {
+    if matches!(raw.as_bytes(), [b' '..=b'~']) {
         return TerminalCell::wide(raw, forced_width.unwrap_or(1)).with_style(style);
     }
     let symbol = printable(raw);
@@ -605,6 +603,26 @@ mod tests {
             assert_eq!(printable(other), "c", "{other:?}");
         }
         assert!(matches!(printable("e\u{301}"), Cow::Borrowed(_)));
+    }
+
+    #[test]
+    fn ascii_fast_path_matches_slow_path_and_respects_forced_width() {
+        use std::num::NonZeroU16;
+        for byte in 0u8..=127 {
+            let bytes = [byte];
+            let symbol = std::str::from_utf8(&bytes).unwrap();
+            let mut cell = Cell::default();
+            cell.set_symbol(symbol);
+            let got = translate_cell(&cell);
+            let expected_symbol = printable(symbol);
+            let expected = TerminalCell::wide(&expected_symbol, expected_symbol.cell_width());
+            assert_eq!(got, expected, "byte {byte:#04x}");
+        }
+        let mut forced = Cell::new("A");
+        forced.set_diff_option(CellDiffOption::ForcedWidth(NonZeroU16::new(2).unwrap()));
+        let translated = translate_cell(&forced);
+        assert_eq!(translated.symbol(), "A");
+        assert_eq!(translated.occupancy().columns(), 2);
     }
 
     #[test]

@@ -1598,12 +1598,12 @@ fn grid_and_scale_helpers() {
 #[test]
 fn stats_count_paint_passes_and_batches_split_on_blending() {
     let mut app = text_app();
-    let entity = app.world_mut().spawn(TerminalGrid::new((4, 1))).id();
+    let entity = app.world_mut().spawn(TerminalGrid::new((4, 2))).id();
     for _ in 0..4 {
         app.update();
     }
     drain_pending(&mut app);
-    let mut blocks = TerminalGrid::new((4, 1));
+    let mut blocks = TerminalGrid::new((4, 2));
     blocks.set_cursor_visible(false);
     blocks.set_cell((0, 0), &TerminalCell::new("█"));
     app.world_mut().entity_mut(entity).insert(blocks);
@@ -3769,11 +3769,11 @@ fn a_font_swapped_while_too_large_is_shaped_once_the_terminal_fits() {
     assert_eq!(stats.shape_misses, 3, "`t`, `e` and `s` are shaped anew");
 }
 
-/// Editing every row of an acknowledged multi-row grid promotes the update to
-/// a full scene (`LoadOp::Clear` + vertical background merging), while editing
-/// a proper subset stays partial.
+/// Editing every row of an acknowledged grid promotes the update to a full
+/// scene (`LoadOp::Clear` + vertical background merging), while editing a
+/// proper subset stays partial.
 #[test]
-fn all_rows_changed_on_multi_row_grid_promotes_to_full_scene() {
+fn all_rows_changed_promotes_to_full_scene() {
     let mut app = text_app();
     let mut terminal = TerminalGrid::new((4, 3));
     terminal.set_cursor_visible(false);
@@ -3806,6 +3806,23 @@ fn all_rows_changed_on_multi_row_grid_promotes_to_full_scene() {
         stats.solid_quads, 1,
         "identical backgrounds merge into one vertical quad"
     );
+
+    // A single-row grid editing its only row also promotes to a full repaint.
+    let mut one_row = TerminalGrid::new((4, 1));
+    one_row.set_cursor_visible(false);
+    one_row.set_cell((0, 0), &TerminalCell::new("█"));
+    let one_row_entity = app.world_mut().spawn(one_row).id();
+    for _ in 0..3 {
+        app.update();
+    }
+    drain_pending(&mut app);
+    grid(&mut app, one_row_entity).set_cell((1, 0), &TerminalCell::new("█"));
+    app.update();
+    let one_row_full = queued(app.world(), one_row_entity).unwrap();
+    assert!(one_row_full.clear.is_some());
+    let one_row_stats = *app.world().get::<TerminalStats>(one_row_entity).unwrap();
+    assert_eq!(one_row_stats.solid_quads, 0);
+    assert_eq!(one_row_stats.draw_batches, 1);
 }
 
 /// Zero-area shaped bitmaps (such as non-breaking spaces) emit no quad and do
