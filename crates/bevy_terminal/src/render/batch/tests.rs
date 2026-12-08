@@ -2842,7 +2842,7 @@ fn cached_ink(app: &App, entity: Entity, text: &str, columns: u16) -> Rect {
         .unwrap_or_else(|| panic!("{text:?} over {columns} cells is cached"));
     let data = &state.glyph_atlas.shadow;
     let mut ink: Option<Rect> = None;
-    for glyph in &state.shapes.entries[index] {
+    for glyph in &state.shapes.entries[index].glyphs {
         assert_eq!(glyph.texture, state.glyph_atlas.id);
         let atlas_size = state.glyph_atlas.size;
         let rect = glyph.uv * atlas_size as f32;
@@ -3680,14 +3680,14 @@ fn font_source_list_waits_for_all_handles_and_resolves_fallbacks() {
         .lookup_current(Face::Regular, "汉", 2)
         .expect("CJK grapheme should shape from FontSource::List");
     assert!(
-        !state.shapes.entries[cjk_index].is_empty(),
+        !state.shapes.entries[cjk_index].glyphs.is_empty(),
         "CJK grapheme should produce at least one glyph"
     );
     let emoji_index = state
         .shapes
         .lookup_current(Face::Regular, "🚀", 2)
         .expect("emoji grapheme should shape from FontSource::List");
-    let emoji_glyphs = &state.shapes.entries[emoji_index];
+    let emoji_glyphs = &state.shapes.entries[emoji_index].glyphs;
     assert!(
         emoji_glyphs.iter().any(|glyph| !glyph.alpha_mask),
         "expected color emoji glyph (`alpha_mask == false`) from FontSource::List"

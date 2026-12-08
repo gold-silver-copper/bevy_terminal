@@ -115,6 +115,7 @@ pub(crate) struct Palette {
     pub(crate) foreground: Resolved,
     pub(crate) background: Resolved,
     indexed: [Resolved; 256],
+    channels: &'static [f32; 256],
 }
 
 /// Linear value of each 8-bit sRGB channel value, for true colours. It does
@@ -128,10 +129,35 @@ impl Palette {
             foreground: Resolved::new(theme.foreground),
             background: Resolved::new(theme.background),
             indexed: std::array::from_fn(|index| Resolved::new(theme.indexed(index as u8))),
+            channels: &CHANNELS,
+        }
+    }
+
+    /// Resolves `color` straight to linear RGBA (skipping sRGB work when not
+    /// dimming), using `default` for [`TerminalColor::Default`].
+    #[inline]
+    pub(crate) fn resolve_linear(&self, color: TerminalColor, default: LinearRgba) -> LinearRgba {
+        match color {
+            TerminalColor::Default => default,
+            TerminalColor::Indexed(index) => self
+                .indexed
+                .get(usize::from(index))
+                .map_or(default, |resolved| resolved.linear),
+            TerminalColor::Rgb(red, green, blue) => {
+                let channels = self.channels;
+                let [r, g, b] = [red, green, blue].map(|value| {
+                    channels
+                        .get(usize::from(value))
+                        .copied()
+                        .unwrap_or_default()
+                });
+                LinearRgba::new(r, g, b, 1.0)
+            }
         }
     }
 
     /// Resolves `color`, using `default` for [`TerminalColor::Default`].
+    #[inline]
     pub(crate) fn resolve(&self, color: TerminalColor, default: Resolved) -> Resolved {
         match color {
             TerminalColor::Default => default,
@@ -141,8 +167,9 @@ impl Palette {
                 .copied()
                 .unwrap_or(default),
             TerminalColor::Rgb(red, green, blue) => {
+                let channels = self.channels;
                 let [r, g, b] = [red, green, blue].map(|value| {
-                    CHANNELS
+                    channels
                         .get(usize::from(value))
                         .copied()
                         .unwrap_or_default()

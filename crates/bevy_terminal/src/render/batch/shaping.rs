@@ -1,6 +1,7 @@
 //! Glyph rasterization, shape lookup, and atlas storage.
 use super::constraint::{Align, Constraint, GlyphSize, Size};
 use super::metrics::{GlyphBox, InkSpan};
+use super::scene::RowReach;
 use super::sprite::{self, Sprite};
 use super::{
     Face, GLYPH_ATLAS_SIZE, GLYPH_FORMAT, RasterMetrics, ShapingFailure, TerminalRenderConfig,
@@ -599,16 +600,85 @@ impl UnifiedGlyphAtlas {
     }
 }
 
+/// A cached shaped run together with precomputed bounds for scene construction.
+#[derive(Clone, Default)]
+pub(super) struct CachedRun {
+    pub(super) glyphs: Vec<CachedGlyph>,
+    /// How many rows above and below its own this run's glyphs reach.
+    pub(super) reach: RowReach,
+    /// Horizontal ink extent `[left, right]` relative to `cell_x`; `left > right`
+    /// when the run has no ink.
+    pub(super) ink_x: (f32, f32),
+    /// Whether every glyph in this run lies strictly within `[0, columns * cell_width]`
+    /// × `[0, cell_height]` (no row overflow, no edge shift, no clipping).
+    pub(super) in_cell: bool,
+}
+
+impl CachedRun {
+    pub(super) fn new(
+        glyphs: Vec<CachedGlyph>,
+        raster: RasterMetrics,
+        columns: u16,
+        sprite: bool,
+    ) -> Self {
+        let cell_width = f32::from(columns) * raster.cell_size.x;
+        let cell_height = raster.cell_size.y;
+        let y_shift = if sprite { 0.0 } else { raster.glyph_offset };
+        let mut reach = RowReach::default();
+        let mut ink_left = f32::INFINITY;
+        let mut ink_right = f32::NEG_INFINITY;
+        let mut in_cell = true;
+        for glyph in &glyphs {
+            let min_x = glyph.offset.x;
+            let max_x = min_x + glyph.size.x;
+            let min_y = glyph.offset.y + y_shift;
+            let max_y = min_y + glyph.size.y;
+            reach = reach.union(RowReach::of(min_y, max_y, cell_height));
+            if !sprite && !glyph.ink.is_empty() {
+                ink_left = ink_left.min(min_x + glyph.ink.left);
+                ink_right = ink_right.max(min_x + glyph.ink.right);
+            }
+            if glyph.size.x <= 0.0
+                || glyph.size.y <= 0.0
+                || min_y < 0.0
+                || max_y > cell_height
+                || min_x < 0.0
+                || max_x > cell_width
+            {
+                in_cell = false;
+            }
+        }
+        if !sprite && ink_right > ink_left && (ink_left < 0.0 || ink_right > cell_width) {
+            in_cell = false;
+        }
+        Self {
+            glyphs,
+            reach,
+            ink_x: (ink_left, ink_right),
+            in_cell,
+        }
+    }
+
+    pub(super) fn empty() -> Self {
+        Self {
+            glyphs: Vec::new(),
+            reach: RowReach::default(),
+            ink_x: (f32::INFINITY, f32::NEG_INFINITY),
+            in_cell: true,
+        }
+    }
+}
+
 #[derive(Default)]
 /// Shaped glyph runs per symbol, keyed by face and by the number of cells
 /// the run is drawn over (which decides how a symbol is constrained).
 ///
 /// Runs are stored in `entries` and looked up by index so a cache hit costs a
-/// single hash lookup and returns a borrow that does not conflict with later
-/// insertions. One-cell runs, the bulk of terminal content, index a table
-/// directly; wider spans use a map.
+/// single lookup and returns a borrow that does not conflict with later
+/// insertions. One-cell ASCII and block-element runs index tables directly;
+/// everything else uses a map.
 pub(super) struct ShapeCaches {
-    pub(super) entries: Vec<Vec<CachedGlyph>>,
+    pub(super) entries: Vec<CachedRun>,
     retained_bytes: usize,
     narrow: [StyleShapes; 4],
     wide: HashMap<(u16, Face), HashMap<String, usize>>,
@@ -619,14 +689,15 @@ pub(super) struct ShapeCaches {
     retired: Option<Box<ShapeCaches>>,
 }
 
-/// Sentinel for an unoccupied ASCII fast-path slot.
+/// Sentinel for an unoccupied direct-table slot.
 pub(super) const ASCII_UNCACHED: u32 = u32::MAX;
 
-/// Shape lookup for one bold/italic class: single-byte ASCII symbols — the
-/// bulk of terminal content — index a table directly with no hashing or
-/// string allocation; everything else uses the map.
+/// Shape lookup for one bold/italic class: single-byte ASCII and Block
+/// Elements (`U+2580..=U+259F`) index fixed arrays with no hashing or string
+/// allocation; everything else uses the map.
 pub(super) struct StyleShapes {
     pub(super) ascii: [u32; 128],
+    pub(super) blocks: [u32; 32],
     pub(super) other: HashMap<String, usize>,
 }
 
@@ -634,6 +705,7 @@ impl Default for StyleShapes {
     fn default() -> Self {
         Self {
             ascii: [ASCII_UNCACHED; 128],
+            blocks: [ASCII_UNCACHED; 32],
             other: HashMap::default(),
         }
     }
@@ -642,6 +714,7 @@ impl Default for StyleShapes {
 impl StyleShapes {
     pub(super) fn clear(&mut self) {
         self.ascii = [ASCII_UNCACHED; 128];
+        self.blocks = [ASCII_UNCACHED; 32];
         self.other.clear();
     }
 }
@@ -650,6 +723,15 @@ impl StyleShapes {
 pub(super) fn ascii_key(text: &str) -> Option<u8> {
     match *text.as_bytes() {
         [byte] if byte < 128 => Some(byte),
+        _ => None,
+    }
+}
+
+/// The direct-index key (`0..32`) for a Block Element (`U+2580..=U+259F`).
+#[inline]
+pub(super) fn block_key(text: &str) -> Option<u8> {
+    match *text.as_bytes() {
+        [0xe2, 0x96, byte @ 0x80..=0x9f] => Some(byte - 0x80),
         _ => None,
     }
 }
@@ -672,20 +754,46 @@ impl ShapeCaches {
             return self.wide.get(&(columns, face))?.get(text).copied();
         }
         let shapes = self.narrow.get(face.index())?;
-        match ascii_key(text) {
-            Some(byte) => {
-                let index = *shapes.ascii.get(usize::from(byte))?;
-                (index != ASCII_UNCACHED).then_some(index as usize)
-            }
-            None => shapes.other.get(text).copied(),
+        if let Some(byte) = ascii_key(text) {
+            let index = *shapes.ascii.get(usize::from(byte))?;
+            (index != ASCII_UNCACHED).then_some(index as usize)
+        } else if let Some(block) = block_key(text) {
+            let index = *shapes.blocks.get(usize::from(block))?;
+            (index != ASCII_UNCACHED).then_some(index as usize)
+        } else {
+            shapes.other.get(text).copied()
         }
     }
 
-    /// The glyphs of the run at `index`.
-    pub(super) fn entry(&self, index: usize) -> &[CachedGlyph] {
-        self.entries.get(index).map_or(&[], Vec::as_slice)
+    /// Fast index lookup for a single-byte ASCII symbol in the current generation.
+    #[inline]
+    pub(super) fn lookup_ascii_index(&self, face: Face, byte: u8) -> Option<usize> {
+        let shapes = self.narrow.get(face.index())?;
+        let index = *shapes.ascii.get(usize::from(byte))?;
+        (index != ASCII_UNCACHED).then_some(index as usize)
     }
 
+    /// Fast index lookup for a Block Element (`U+2580..=U+259F`) in the current generation.
+    #[inline]
+    pub(super) fn lookup_block_index(&self, face: Face, block: u8) -> Option<usize> {
+        let shapes = self.narrow.get(face.index())?;
+        let index = *shapes.blocks.get(usize::from(block))?;
+        (index != ASCII_UNCACHED).then_some(index as usize)
+    }
+
+    /// The cached run at `index`.
+    #[inline]
+    pub(super) fn run(&self, index: usize) -> Option<&CachedRun> {
+        self.entries.get(index)
+    }
+
+    /// The glyphs of the run at `index`.
+    #[cfg(test)]
+    pub(super) fn entry(&self, index: usize) -> &[CachedGlyph] {
+        self.entries.get(index).map_or(&[], |run| &run.glyphs)
+    }
+
+    #[cfg(test)]
     pub(super) fn insert(
         &mut self,
         face: Face,
@@ -696,8 +804,33 @@ impl ShapeCaches {
         if Self::bytes(text, &glyphs) > MAX_SHAPE_BYTES {
             return Cow::Owned(glyphs);
         }
-        let index = self.insert_entry(face, text, columns, glyphs);
+        let index = self.insert_entry(
+            face,
+            text,
+            columns,
+            CachedRun {
+                glyphs,
+                ..CachedRun::empty()
+            },
+        );
         Cow::Borrowed(self.entry(index))
+    }
+
+    pub(super) fn insert_run(
+        &mut self,
+        face: Face,
+        text: &str,
+        columns: u16,
+        run: CachedRun,
+    ) -> Cow<'_, CachedRun> {
+        if Self::bytes(text, &run.glyphs) > MAX_SHAPE_BYTES {
+            return Cow::Owned(run);
+        }
+        let index = self.insert_entry(face, text, columns, run);
+        match self.entries.get(index) {
+            Some(entry) => Cow::Borrowed(entry),
+            None => Cow::Owned(CachedRun::empty()),
+        }
     }
 
     fn bytes(text: &str, glyphs: &[CachedGlyph]) -> usize {
@@ -705,14 +838,8 @@ impl ShapeCaches {
     }
 
     /// Caches a run within the byte limit, returning its index.
-    fn insert_entry(
-        &mut self,
-        face: Face,
-        text: &str,
-        columns: u16,
-        glyphs: Vec<CachedGlyph>,
-    ) -> usize {
-        let bytes = Self::bytes(text, &glyphs);
+    fn insert_entry(&mut self, face: Face, text: &str, columns: u16, run: CachedRun) -> usize {
+        let bytes = Self::bytes(text, &run.glyphs);
         if self.entries.len() >= MAX_SHAPE_ENTRIES
             || bytes > MAX_SHAPE_BYTES.saturating_sub(self.retained_bytes)
         {
@@ -725,18 +852,23 @@ impl ShapeCaches {
         }
         self.retained_bytes += bytes;
         let index = self.entries.len();
-        self.entries.push(glyphs);
+        self.entries.push(run);
         if columns != 1 {
             self.wide
                 .entry((columns, face))
                 .or_default()
                 .insert(text.to_owned(), index);
         } else if let Some(shapes) = self.narrow.get_mut(face.index()) {
-            match ascii_key(text).and_then(|byte| shapes.ascii.get_mut(usize::from(byte))) {
-                Some(slot) => *slot = index as u32,
-                None => {
-                    shapes.other.insert(text.to_owned(), index);
-                }
+            if let Some(slot) =
+                ascii_key(text).and_then(|byte| shapes.ascii.get_mut(usize::from(byte)))
+            {
+                *slot = index as u32;
+            } else if let Some(slot) =
+                block_key(text).and_then(|block| shapes.blocks.get_mut(usize::from(block)))
+            {
+                *slot = index as u32;
+            } else {
+                shapes.other.insert(text.to_owned(), index);
             }
         }
         index
@@ -954,10 +1086,21 @@ fn align(align: Align, start: f64, length: f64, drawn: f32) -> f32 {
 /// the face's advance, as Ghostty draws it. Emoji, Nerd Fonts icons and other
 /// symbols follow Ghostty's constraints (see [`constraint_for`] and
 /// [`fit_run`]) against the primary face's box.
+#[cfg(test)]
 pub(super) fn cached_shape<'s>(
     context: &'s mut ShapeContext<'_, '_>,
     target_run: Run<'_>,
 ) -> Cow<'s, [CachedGlyph]> {
+    match cached_run(context, target_run) {
+        Cow::Borrowed(run) => Cow::Borrowed(&run.glyphs),
+        Cow::Owned(run) => Cow::Owned(run.glyphs),
+    }
+}
+
+pub(super) fn cached_run<'s>(
+    context: &'s mut ShapeContext<'_, '_>,
+    target_run: Run<'_>,
+) -> Cow<'s, CachedRun> {
     let ShapeContext {
         layout,
         cx,
@@ -973,7 +1116,10 @@ pub(super) fn cached_shape<'s>(
         columns,
     } = target_run;
     if let Some(index) = shapes.lookup(face, text, columns) {
-        return Cow::Borrowed(shapes.entry(index));
+        return match shapes.run(index) {
+            Some(run) => Cow::Borrowed(run),
+            None => Cow::Owned(CachedRun::empty()),
+        };
     }
     stats.shape_misses = stats.shape_misses.saturating_add(1);
     if let Some(codepoint) = sprite::sprite_codepoint(text) {
@@ -999,7 +1145,7 @@ pub(super) fn cached_shape<'s>(
                 Some((drawn, entry))
             })
         else {
-            return shapes.insert(face, text, columns, Vec::new());
+            return shapes.insert_run(face, text, columns, CachedRun::empty());
         };
         let glyph = CachedGlyph {
             texture: glyph_atlas.id,
@@ -1009,17 +1155,22 @@ pub(super) fn cached_shape<'s>(
             alpha_mask: true,
             ink,
         };
-        return shapes.insert(face, text, columns, vec![glyph]);
+        return shapes.insert_run(
+            face,
+            text,
+            columns,
+            CachedRun::new(vec![glyph], raster, columns, true),
+        );
     }
     let Some(shaped) = shape_run(text, face, layout, cx) else {
-        return Cow::Borrowed(&[]);
+        return Cow::Owned(CachedRun::empty());
     };
     // Each independently shaped cell otherwise centers its own fallback face
     // in the line. Ordinary runs share the configured primary face's baseline.
     // This is an integer translation, so rasterization phase is unchanged.
     let translate = Vec2::new(0.0, raster.baseline - shaped.baseline);
     let Some(fitted) = fit_run(target_run, layout, cx, shaped, translate) else {
-        return Cow::Borrowed(&[]);
+        return Cow::Owned(CachedRun::empty());
     };
     let (translate, stretch) = (fitted.translate, fitted.stretch);
     let mut cached = Vec::with_capacity(fitted.run.glyphs.len());
@@ -1061,8 +1212,14 @@ pub(super) fn cached_shape<'s>(
                 .get_or_insert_with(|| ShapingFailure::AtlasUnavailable {
                     fonts: Box::new(config.font.clone()),
                 });
-            return Cow::Borrowed(&[]);
+            return Cow::Owned(CachedRun::empty());
         };
+        // Zero-area bitmaps (e.g. invisible/control glyphs from Bevy's shaper)
+        // draw nothing; skipping them avoids falling back to Bevy's atlas
+        // texture and splitting draw batches.
+        if rect.is_empty() || size.x <= 0.0 || size.y <= 0.0 {
+            continue;
+        }
         let source = SourceGlyph { texture, rect };
         let scaled = stretch.map(|_| size.as_uvec2());
         // Without room in the atlas, or CPU pixels to copy, it is drawn from
@@ -1084,7 +1241,12 @@ pub(super) fn cached_shape<'s>(
             ink,
         });
     }
-    shapes.insert(face, text, columns, cached)
+    shapes.insert_run(
+        face,
+        text,
+        columns,
+        CachedRun::new(cached, raster, columns, false),
+    )
 }
 
 #[cfg(test)]
