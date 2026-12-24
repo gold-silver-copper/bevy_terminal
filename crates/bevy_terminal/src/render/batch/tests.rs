@@ -738,6 +738,32 @@ fn the_output_image_is_resized_against_its_real_size() {
 }
 
 #[test]
+fn a_restored_output_image_is_drawn_whole() {
+    let mut app = text_app();
+    let mut terminal = TerminalGrid::new((2, 2));
+    terminal.set_cell((0, 0), &TerminalCell::new("█"));
+    let entity = app.world_mut().spawn(terminal).id();
+    for _ in 0..4 {
+        app.update();
+    }
+    drain_pending(&mut app);
+    let texture = app.world().get::<TerminalTexture>(entity).unwrap().clone();
+    let size = texture.measured().unwrap().size();
+    // An image of another size takes the place of the drawn one.
+    app.world_mut()
+        .resource_mut::<Assets<Image>>()
+        .insert(texture.image.id(), make_target_image(size + UVec2::ONE))
+        .unwrap();
+    app.update();
+    grid(&mut app, entity).set_cell((0, 1), &TerminalCell::new("█"));
+    app.update();
+    let images = app.world().resource::<Assets<Image>>();
+    assert_eq!(images.get(texture.image.id()).unwrap().size(), size);
+    let stats = app.world().get::<TerminalStats>(entity).unwrap();
+    assert_eq!(stats.glyph_quads, 2, "the new image shows both blocks");
+}
+
+#[test]
 fn idle_output_is_stable_and_application_ui_is_untouched() {
     #[derive(Resource, Default)]
     struct Changes(usize);
