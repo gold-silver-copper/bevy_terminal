@@ -289,7 +289,7 @@ fn shades_are_opaque_dots_at_their_density() {
 /// checkerboard keeps alternating across the edges between cells.
 #[test]
 fn shades_tile_across_cells() {
-    for (width, height) in SHADE_CELLS {
+    for (width, height) in SHADE_CELLS.into_iter().chain([(8, 17)]) {
         let ink = ink(0x2592, width, height);
         let at = |x: u32, y: u32| ink[(y * width + x) as usize];
         for y in 0..height {
@@ -468,6 +468,17 @@ fn ellipse_pieces_trace_their_quarter_in_order() {
     assert_eq!(bottom_left[3], bottom_right[3]);
     assert_eq!([top_left[2].x, bottom_left[1].x], [top_left[3].x; 2]);
     assert_eq!([top_right[2].x, bottom_right[1].x], [top_right[3].x; 2]);
+}
+
+#[test]
+fn checkerboards_keep_alternating_across_stacked_cells() {
+    let (width, height) = (10, 22);
+    for codepoint in [0x1fb95, 0x1fb96] {
+        let ink = ink(codepoint, width, height);
+        for x in 0..width {
+            assert_ne!(ink[((height - 1) * width + x) as usize], ink[x as usize]);
+        }
+    }
 }
 
 /// The two checkerboards are each other's negative, even in a cell too
