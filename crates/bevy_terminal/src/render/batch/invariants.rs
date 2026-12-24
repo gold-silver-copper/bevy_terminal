@@ -250,31 +250,47 @@ fn a_sprite_draws_alone_after_a_screen_that_overflows_the_atlas() {
     assert!(stats.glyph_quads > 0, "the lone Braille cell must be drawn");
 }
 
-/// The atlas starts afresh for a lost sprite only when the grid changed: a
-/// blink frees no room.
+/// Sprites the largest atlas has no room for are drawn from images of their
+/// own, so edits that bring no new symbol rebuild and upload nothing.
 #[test]
-fn a_blinking_cursor_does_not_rebuild_an_atlas_too_small_for_the_screen() {
+fn a_screen_of_more_sprites_than_the_atlas_holds_is_drawn_whole_and_edited_cheaply() {
     let (mut app, entities) = app(1, 200.0);
     let entity = entities[0];
-    let step = std::time::Duration::from_millis(250);
-    app.insert_resource(bevy::time::TimeUpdateStrategy::ManualDuration(step));
-    let mut config = app
-        .world_mut()
-        .get_mut::<TerminalRenderConfig>(entity)
-        .unwrap();
-    config.cursor.blink_hz = Some(2.0);
     fill_with(&mut app, entity, '⠁'..='⣿');
-    let mut grid = app.world_mut().get_mut::<TerminalGrid>(entity).unwrap();
-    grid.set_cursor_visible(true);
     app.update();
-    let state = app.world().get::<BatchMainState>(entity).unwrap();
-    assert!(state.glyph_atlas.lost_sprite, "the screen must not fit");
-    for _ in 0..2 {
-        take_queued(app.world_mut(), entity);
+    let scene = take_queued(app.world_mut(), entity).unwrap();
+    assert_eq!(scene.atlas_size, GLYPH_ATLAS_SIZE);
+    let mut own = scene.batches.iter().map(|batch| batch.texture);
+    assert!(own.any(|texture| texture != scene.atlas), "it must not fit");
+    let stats = app.world().get::<TerminalStats>(entity).unwrap();
+    assert_eq!(stats.glyph_quads, 255, "every pattern is drawn");
+    // The first cells lose their only pattern, so the set shrinks each time.
+    for x in 0..4 {
+        let mut grid = app.world_mut().get_mut::<TerminalGrid>(entity).unwrap();
+        assert!(grid.set_cell((x, 0), &TerminalCell::from('⣿')));
         app.update();
-        assert!(queued(app.world(), entity).is_some(), "the cursor blinked");
-        assert_eq!(shape_misses(&app, entity), 0);
+        let scene = take_queued(app.world_mut(), entity).unwrap();
+        assert_eq!(shape_misses(&app, entity), 0, "edit {x}");
+        assert!(scene.atlas_uploads.is_empty(), "edit {x}");
+        let images = app.world().resource::<Assets<Image>>();
+        let live = |id| id == scene.atlas || images.contains(id);
+        assert!(scene.batches.iter().all(|batch| live(batch.texture)));
     }
+    // They go when the atlas next starts afresh.
+    let count = |app: &App| app.world().resource::<Assets<Image>>().len();
+    let crowded = count(&app);
+    let state = app.world().get::<BatchMainState>(entity).unwrap();
+    let held = state.glyph_atlas.borrowed.len();
+    app.world_mut()
+        .get_mut::<BatchMainState>(entity)
+        .unwrap()
+        .glyph_atlas
+        .clear();
+    for _ in 0..2 {
+        app.update();
+    }
+    assert!(held > 0);
+    assert_eq!(count(&app), crowded - held);
 }
 
 #[test]

@@ -165,6 +165,15 @@ pub(crate) struct Sprite {
     pub(crate) alpha: Vec<u8>,
 }
 
+impl Sprite {
+    /// White RGBA8 texels carrying the coverage in alpha.
+    pub(crate) fn pixels(&self) -> Vec<u8> {
+        (self.alpha.iter())
+            .flat_map(|&a| [255, 255, 255, a])
+            .collect()
+    }
+}
+
 impl Canvas {
     /// A canvas for a `width` × `height` cell with a quarter-cell margin.
     pub(crate) fn new(width: u32, height: u32) -> Self {

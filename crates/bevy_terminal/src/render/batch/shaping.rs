@@ -7,9 +7,12 @@ use super::{
     TerminalStats, TextContext, text_font,
 };
 use bevy::{
+    asset::RenderAssetUsages,
+    image::{ImageSampler, ToExtents},
     math::DVec2,
     platform::collections::HashMap,
     prelude::*,
+    render::render_resource::TextureDimension,
     text::{
         ComputedTextBlock, LetterSpacing, LineBreak, LineHeight, RemSize, TextBounds, TextElement,
         TextLayoutInfo,
@@ -452,11 +455,11 @@ pub(super) struct UnifiedGlyphAtlas {
     /// Whether an entry the largest atlas could hold did not fit; the sync
     /// that sees it starts the atlas afresh.
     pub(super) overflowed: bool,
-    /// Whether that entry was a sprite, which no other atlas holds: it is
-    /// blank until the atlas starts afresh.
-    pub(super) lost_sprite: bool,
-    /// The Bevy atlases that cached runs without room here draw from, kept
-    /// alive as long as those runs.
+    /// Whether the atlas has started afresh at its largest for this update,
+    /// so what still has no room must be drawn from elsewhere.
+    pub(super) last: bool,
+    /// The images that cached runs without room here draw from (Bevy's
+    /// atlases, and one per sprite), kept alive as long as those runs.
     pub(super) borrowed: Vec<Handle<Image>>,
     /// Whether no entry has been handed to a scene since the atlas was last
     /// cleared: the next scene's uploads then hold every entry.
@@ -480,7 +483,7 @@ impl Default for UnifiedGlyphAtlas {
             row_height: 0,
             uploads: Vec::new(),
             overflowed: false,
-            lost_sprite: false,
+            last: false,
             borrowed: Vec::new(),
             fresh: true,
             #[cfg(test)]
@@ -524,9 +527,33 @@ impl UnifiedGlyphAtlas {
             codepoint,
             size: cell,
         };
-        // White texels carrying the coverage in alpha.
-        let pixels = sprite.alpha.iter().flat_map(|&a| [255, 255, 255, a]);
-        self.entry(key, sprite.size, || Some(pixels.collect()))
+        self.entry(key, sprite.size, || Some(sprite.pixels()))
+    }
+
+    /// Gives a sprite that [`Self::cache_sprite`] had no room for an image of
+    /// its own, unless the atlas is about to start afresh.
+    fn lend_sprite(
+        &mut self,
+        sprite: &Sprite,
+        images: &mut Assets<Image>,
+    ) -> Option<(AssetId<Image>, (Vec4, InkSpan))> {
+        if !self.last || sprite.size.max_element() > GLYPH_ATLAS_SIZE - 2 {
+            return None;
+        }
+        let pixels = sprite.pixels();
+        let ink = alpha_ink(&pixels, sprite.size);
+        let mut image = Image::new(
+            sprite.size.to_extents(),
+            TextureDimension::D2,
+            pixels,
+            GLYPH_FORMAT,
+            RenderAssetUsages::RENDER_WORLD,
+        );
+        image.sampler = ImageSampler::nearest();
+        let handle = images.add(image);
+        let texture = handle.id();
+        self.borrowed.push(handle);
+        Some((texture, (Vec4::new(0.0, 0.0, 1.0, 1.0), ink)))
     }
 
     /// The entry for `key`, adding the `size` RGBA8 `pixels` on a miss. What
@@ -555,7 +582,6 @@ impl UnifiedGlyphAtlas {
         }
         if x + size.x + 1 > self.size || y + size.y + 1 > self.size {
             self.overflowed = true;
-            self.lost_sprite |= matches!(key, AtlasKey::Sprite { .. });
             return None;
         }
         let ink = alpha_ink(&pixels, size);
@@ -595,22 +621,19 @@ impl UnifiedGlyphAtlas {
         self.row_height = 0;
         self.uploads.clear();
         self.overflowed = false;
-        self.lost_sprite = false;
         self.borrowed.clear();
         self.fresh = true;
     }
 
-    /// Starts a full atlas afresh, twice as large while it can grow; says
-    /// whether it grew.
-    pub(super) fn restart(&mut self) -> bool {
-        let grew = self.size < GLYPH_ATLAS_SIZE;
-        if grew {
+    /// Starts a full atlas afresh, twice as large while it can grow.
+    pub(super) fn restart(&mut self) {
+        self.last = self.size >= GLYPH_ATLAS_SIZE;
+        if !self.last {
             self.size *= 2;
             #[cfg(test)]
             self.shadow.clear();
         }
         self.clear();
-        grew
     }
 
     /// Hands the queued entries to a scene, with whether they are all there is.
@@ -1014,19 +1037,23 @@ pub(super) fn cached_shape<'s>(
         };
         // A sprite spans its cell: one in a cell the largest atlas could not
         // hold is not drawn at all. Without room in the atlas it is blank
-        // until the atlas starts afresh, which forgets the cached run.
-        let Some((drawn, (uv, ink))) = (cell.max_element() <= GLYPH_ATLAS_SIZE - 2)
+        // until the atlas starts afresh, which forgets the cached run, or
+        // has an image of its own once that did not help.
+        let Some((drawn, texture, (uv, ink))) = (cell.max_element() <= GLYPH_ATLAS_SIZE - 2)
             .then(|| sprite::draw(codepoint, metrics))
             .flatten()
             .and_then(|drawn| {
-                let entry = glyph_atlas.cache_sprite(codepoint, cell, &drawn)?;
-                Some((drawn, entry))
+                let (texture, entry) = match glyph_atlas.cache_sprite(codepoint, cell, &drawn) {
+                    Some(entry) => (glyph_atlas.id, entry),
+                    None => glyph_atlas.lend_sprite(&drawn, cx.images)?,
+                };
+                Some((drawn, texture, entry))
             })
         else {
             return shapes.insert(face, text, columns, Vec::new());
         };
         let glyph = CachedGlyph {
-            texture: glyph_atlas.id,
+            texture,
             offset: drawn.offset.as_vec2(),
             size: drawn.size.as_vec2(),
             uv,
