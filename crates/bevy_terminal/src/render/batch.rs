@@ -1213,8 +1213,9 @@ fn sync_terminal(
             // render world. If a newer payload is already waiting in the main world, make its
             // replacement a complete image of the newest grid so rows changed by an intermediate
             // payload cannot be lost when that payload is superseded.
-            let Some(repaint) = Repaint::for_rows(rows, now.size.height, submissions.all_drawn())
-            else {
+            // An image that `publish` is about to replace needs a complete one too.
+            let intact = submissions.all_drawn() && is_sized(&text.images, output.id(), size);
+            let Some(repaint) = Repaint::for_rows(rows, now.size.height, intact) else {
                 retained.drawn = Some(now);
                 retained.blink = blink;
                 return Ok(None);
@@ -1288,6 +1289,11 @@ fn sync_terminal(
     Ok(Some(geometry))
 }
 
+/// Whether the `output` image exists at `size`.
+fn is_sized(images: &Assets<Image>, output: AssetId<Image>, size: UVec2) -> bool {
+    images.get(output).is_some_and(|image| image.size() == size)
+}
+
 /// Sizes `output` to `geometry`, the only way geometry is published, so an
 /// image and the geometry describing it cannot disagree. The image is
 /// reallocated in place so its handle stays stable; the render world
@@ -1297,9 +1303,7 @@ fn publish(
     output: AssetId<Image>,
     geometry: TerminalGeometry,
 ) -> Result<TerminalGeometry, SyncError> {
-    if images
-        .get(output)
-        .is_none_or(|image| image.size() != geometry.size)
+    if !is_sized(images, output, geometry.size)
         && images
             .insert(output, make_target_image(geometry.size))
             .is_err()
