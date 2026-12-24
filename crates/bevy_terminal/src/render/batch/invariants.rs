@@ -277,6 +277,21 @@ fn a_blinking_cursor_does_not_rebuild_an_atlas_too_small_for_the_screen() {
     }
 }
 
+#[test]
+fn editing_a_duplicate_sprite_without_changing_the_set_reuses_shapes() {
+    let (mut app, entities) = app(1, 200.0);
+    let entity = entities[0];
+    fill_with(&mut app, entity, ('⠁'..='⣿').cycle());
+    app.update();
+    take_queued(app.world_mut(), entity).unwrap();
+
+    // The first 255 cells still contain every pattern.
+    let mut grid = app.world_mut().get_mut::<TerminalGrid>(entity).unwrap();
+    assert!(grid.set_cell((39, 11), &TerminalCell::from('⠁')));
+    app.update();
+    assert_eq!(shape_misses(&app, entity), 0);
+}
+
 /// A screen whose glyphs overflow the largest atlas draws the rest from
 /// Bevy's atlases; the overflow is not remembered, so a later change that
 /// brings no new glyph shapes nothing.
