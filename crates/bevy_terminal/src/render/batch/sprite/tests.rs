@@ -285,6 +285,32 @@ fn shades_are_opaque_dots_at_their_density() {
     }
 }
 
+/// Half-scale 4x8 cells still draw `▒` with coverage strictly between `░` and `▓`.
+#[test]
+fn shades_are_visible_and_ordered_in_narrow_cells() {
+    let metrics = metrics(4, 8, 1);
+    let coverage = |codepoint| -> u32 {
+        cell_alpha(codepoint, metrics)
+            .into_iter()
+            .map(u32::from)
+            .sum()
+    };
+    let [light, medium, dark] = [0x2591, 0x2592, 0x2593].map(coverage);
+    let full = metrics.cell_width * metrics.cell_height * 255;
+    assert!(
+        medium > 0,
+        "U+2592 drew no ink in {}x{} cell (light={light}, medium={medium}, dark={dark})",
+        metrics.cell_width,
+        metrics.cell_height
+    );
+    assert!(
+        0 < light && light < medium && medium < dark && dark < full,
+        "shades in {}x{} cell must increase from light to dark (light={light}, medium={medium}, dark={dark}, full={full})",
+        metrics.cell_width,
+        metrics.cell_height
+    );
+}
+
 /// Every pattern period fits the cell a whole number of times, so the
 /// checkerboard keeps alternating across the edges between cells.
 #[test]
