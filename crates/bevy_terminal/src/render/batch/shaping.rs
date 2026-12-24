@@ -452,6 +452,9 @@ pub(super) struct UnifiedGlyphAtlas {
     /// Whether an entry the largest atlas could hold did not fit; the sync
     /// that sees it starts the atlas afresh.
     pub(super) overflowed: bool,
+    /// The Bevy atlases that cached runs without room here draw from, kept
+    /// alive as long as those runs.
+    pub(super) borrowed: Vec<Handle<Image>>,
     /// Whether no entry has been handed to a scene since the atlas was last
     /// cleared: the next scene's uploads then hold every entry.
     pub(super) fresh: bool,
@@ -474,6 +477,7 @@ impl Default for UnifiedGlyphAtlas {
             row_height: 0,
             uploads: Vec::new(),
             overflowed: false,
+            borrowed: Vec::new(),
             fresh: true,
             #[cfg(test)]
             shadow: Vec::new(),
@@ -586,6 +590,7 @@ impl UnifiedGlyphAtlas {
         self.row_height = 0;
         self.uploads.clear();
         self.overflowed = false;
+        self.borrowed.clear();
         self.fresh = true;
     }
 
@@ -1104,6 +1109,11 @@ pub(super) fn cached_shape<'s>(
             Some(entry) => (glyph_atlas.id, entry),
             None => {
                 let (uv, ink) = unatlased(image, rect);
+                if !glyph_atlas.borrowed.iter().any(|held| held.id() == texture) {
+                    glyph_atlas
+                        .borrowed
+                        .extend(cx.images.get_strong_handle(texture));
+                }
                 let (left, right) = (ink.left * widen, ink.right * widen);
                 (texture, (uv, InkSpan { left, right }))
             }
