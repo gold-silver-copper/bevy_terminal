@@ -362,7 +362,8 @@ fn initialize_terminal<S: TerminalSource>(add: On<Add<S>>, mut commands: Command
     commands
         .entity(add.entity)
         .queue_silenced(move |mut entity: EntityWorldMut| {
-            if !entity.contains::<TerminalRenderConfig>() {
+            // Nor does one whose source was removed before it runs.
+            if !(entity.contains::<S>() && entity.contains::<TerminalRenderConfig>()) {
                 return;
             }
             if entity.contains::<BatchMainState>() {
