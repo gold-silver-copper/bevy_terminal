@@ -3494,6 +3494,51 @@ fn custom_source_auto_requires_render_config() {
 }
 
 #[test]
+fn a_source_removed_while_it_is_added_leaves_no_terminal_behind() {
+    use bevy::ecs::{lifecycle::HookContext, world::DeferredWorld};
+    #[derive(Component)]
+    struct CustomSource(TerminalGrid);
+
+    impl TerminalSource for CustomSource {
+        fn grid(&self) -> &TerminalGrid {
+            &self.0
+        }
+    }
+
+    #[derive(Component)]
+    #[component(on_add = cancel)]
+    struct Cancel;
+
+    fn cancel(mut world: DeferredWorld, context: HookContext) {
+        let mut commands = world.commands();
+        commands.entity(context.entity).remove::<TerminalGrid>();
+    }
+
+    let mut app = text_app();
+    app.add_plugins(TerminalSourcePlugin::<CustomSource>::default());
+    let entity = app
+        .world_mut()
+        .spawn((Cancel, TerminalGrid::new((4, 2))))
+        .id();
+    app.update();
+    assert!(app.world().get::<TerminalGrid>(entity).is_none());
+    let abandoned = app.world().get::<TerminalTexture>(entity).is_some();
+    // The entity's only source from here on is drawn.
+    app.world_mut()
+        .entity_mut(entity)
+        .insert(CustomSource(TerminalGrid::new((5, 3))));
+    for _ in 0..3 {
+        app.update();
+    }
+    let texture = app.world().get::<TerminalTexture>(entity);
+    let drawn = texture.and_then(TerminalTexture::measured);
+    assert_eq!(
+        (abandoned, drawn.map(TerminalGeometry::grid)),
+        (false, Some(GridSize::new(5, 3)))
+    );
+}
+
+#[test]
 fn second_source_on_same_entity_does_not_clobber_or_tear_down_first() {
     #[derive(Component)]
     struct ExtraSource(TerminalGrid);
