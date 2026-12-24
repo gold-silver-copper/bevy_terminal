@@ -264,9 +264,12 @@ fn ink(codepoint: u32, width: u32, height: u32) -> Vec<bool> {
 
 const SHADE_CELLS: [(u32, u32); 6] = [(8, 16), (9, 17), (11, 21), (14, 31), (18, 36), (28, 62)];
 
+/// Cells with fewer pixels than the shades have dots, along either axis.
+const SMALL_CELLS: [(u32, u32); 6] = [(2, 4), (3, 7), (4, 8), (5, 10), (7, 15), (8, 17)];
+
 #[test]
 fn shades_are_opaque_dots_at_their_density() {
-    for (width, height) in SHADE_CELLS {
+    for (width, height) in SHADE_CELLS.into_iter().chain([(2, 4), (4, 8)]) {
         for (codepoint, density) in [(0x2591, 0.25), (0x2592, 0.5), (0x2593, 0.75)] {
             let ink = ink(codepoint, width, height);
             let inked = ink.iter().filter(|inked| **inked).count() as f64 / ink.len() as f64;
@@ -315,7 +318,7 @@ fn shades_are_visible_and_ordered_in_narrow_cells() {
 /// checkerboard keeps alternating across the edges between cells.
 #[test]
 fn shades_tile_across_cells() {
-    for (width, height) in SHADE_CELLS.into_iter().chain([(8, 17)]) {
+    for (width, height) in SHADE_CELLS.into_iter().chain(SMALL_CELLS) {
         let ink = ink(0x2592, width, height);
         let at = |x: u32, y: u32| ink[(y * width + x) as usize];
         for y in 0..height {

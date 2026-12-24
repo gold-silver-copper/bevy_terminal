@@ -29,26 +29,36 @@ pub(crate) enum Shade {
 /// holds a whole number of every pattern's horizontal periods.
 const DOT_COLUMNS: u32 = 8;
 
+/// The columns and rows of about square dots a pattern divides a `cell`
+/// into, at most `columns` (a power of two) across.
+///
+/// Both are even, so the dots of adjoining cells continue each other, and
+/// neither exceeds the cell's pixels (from two up), so no dot is left out.
+pub(super) fn dot_grid(columns: u32, cell: UVec2) -> UVec2 {
+    let cell = cell.max(UVec2::ONE);
+    let columns = columns.min(1 << cell.x.max(2).ilog2());
+    let pairs = (columns / 2 * cell.y + cell.x / 2) / cell.x;
+    UVec2::new(columns, 2 * pairs.clamp(1, (cell.y / 2).max(1)))
+}
+
 impl Shade {
     /// Whether the shade inks the pixel at `x`, `y` (cell coordinates) of a
     /// `cell`-sized cell.
     ///
-    /// The dots divide the cell into [`DOT_COLUMNS`] columns and an even
-    /// number of rows chosen to keep them about square, so every pattern
-    /// period fits the cell a whole number of times and the dots of adjoining
-    /// cells continue each other.
+    /// The dots divide the cell into the [`dot_grid`] of [`DOT_COLUMNS`], so
+    /// every pattern period fits the cell a whole number of times (in a cell
+    /// under four pixels wide, a two-column half of it keeps the density).
     fn inks(self, cell: UVec2, x: i32, y: i32) -> bool {
         if self == Shade::On {
             return true;
         }
-        let pairs = (DOT_COLUMNS / 2 * cell.y + cell.x / 2) / cell.x;
-        let rows = 2 * pairs.max(1);
+        let dots = dot_grid(DOT_COLUMNS, cell);
         let dot = |position: i32, size: u32, count: u32| {
             (i64::from(position) * i64::from(count))
                 .div_euclid(i64::from(size))
                 .rem_euclid(i64::from(count)) as u32
         };
-        let (column, row) = (dot(x, cell.x, DOT_COLUMNS), dot(y, cell.y, rows));
+        let (column, row) = (dot(x, cell.x, dots.x), dot(y, cell.y, dots.y));
         let light = (column + 2 * (row % 2)) % 4 == 2;
         match self {
             Shade::Light => light,
