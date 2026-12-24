@@ -487,6 +487,21 @@ fn checkerboards_are_complementary_in_shallow_cells() {
     }
 }
 
+/// So they are in a cell too narrow for a whole checker column.
+#[test]
+fn checkerboards_are_complementary_in_narrow_cells() {
+    let metrics = metrics(2, 4, 1);
+    let [even, odd] = [0x1fb95, 0x1fb96].map(|codepoint| cell_alpha(codepoint, metrics));
+    let inked = |cell: &[u8]| cell.iter().filter(|alpha| **alpha > 0).count();
+    assert!(
+        inked(&even) > 0 && inked(&odd) > 0,
+        "inked pixels of 8: {} and {}",
+        inked(&even),
+        inked(&odd)
+    );
+    assert!(even.iter().zip(&odd).all(|(e, o)| (*e > 0) != (*o > 0)));
+}
+
 /// The unallocated U+1FB93 between two sprites is left to the font.
 #[test]
 fn the_unallocated_legacy_codepoint_is_not_a_sprite() {
