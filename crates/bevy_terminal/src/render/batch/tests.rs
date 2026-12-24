@@ -2669,6 +2669,41 @@ fn stats_count_only_the_submitted_payload() {
     assert_eq!(payload(unpublished), [0; 4], "{unpublished}");
 }
 
+#[cfg(feature = "timings")]
+#[test]
+fn a_failed_scene_reports_the_time_it_took() {
+    let mut app = text_app();
+    let mut terminal = TerminalGrid::new((4, 2));
+    write_text(&mut terminal, "AB");
+    let entity = app.world_mut().spawn(terminal).id();
+    for _ in 0..4 {
+        app.update();
+    }
+    let stats = |app: &App| *app.world().get::<TerminalStats>(entity).unwrap();
+    grid(&mut app, entity).set_cell((2, 0), &TerminalCell::new("A"));
+    app.update();
+    assert!(stats(&app).scene_ns > 0, "a drawn scene is timed");
+
+    // "A" is shaped again from a Bevy atlas that has gone.
+    let atlases = app.world().resource::<FontAtlasSet>().values().flatten();
+    let textures: Vec<_> = atlases.map(|atlas| atlas.texture.id()).collect();
+    let mut images = app.world_mut().resource_mut::<Assets<Image>>();
+    for id in textures {
+        images.remove(id).unwrap();
+    }
+    let mut state = app.world_mut().get_mut::<BatchMainState>(entity).unwrap();
+    state.shapes.clear();
+    grid(&mut app, entity).set_cell((3, 0), &TerminalCell::new("A"));
+    app.update();
+    assert_eq!(
+        app.world().get::<TerminalTexture>(entity).unwrap().status,
+        TerminalStatus::Failed(TerminalFailure::ShapingFailed)
+    );
+    let failed = stats(&app);
+    assert!(failed.shape_misses > 0, "a scene was attempted: {failed}");
+    assert!(failed.scene_ns > 0, "the failed scene took time: {failed}");
+}
+
 #[test]
 fn full_rebuilds_merge_identical_backgrounds_vertically() {
     let mut app = text_app();
