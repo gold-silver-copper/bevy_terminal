@@ -524,6 +524,56 @@ fn stretched_glyphs_drawn_from_bevys_atlas_sample_only_their_ink() {
 }
 
 #[test]
+fn a_scene_draws_only_from_live_textures_after_bevys_atlases_are_cleared() {
+    let mut app = text_app();
+    let font = app
+        .world_mut()
+        .resource_mut::<Assets<Font>>()
+        .add(Font::from_bytes(
+            include_bytes!("../../../assets/fonts/fidelity/FidelityNerdSymbols.ttf").to_vec(),
+        ));
+    let mut terminal = TerminalGrid::new((1, 1));
+    write_text(&mut terminal, "\u{e0c0}");
+    // The stretched flame is wider than the largest atlas, so it is drawn
+    // from Bevy's.
+    let config = TerminalRenderConfig {
+        font: super::super::FontFaces::regular(font),
+        sizing: TerminalSizing::Fixed {
+            cell_size: Vec2::new(4200.0, 40.0),
+            font_size: 20.0,
+        },
+        ..default()
+    };
+    let entity = app.world_mut().spawn((terminal, config)).id();
+    for _ in 0..4 {
+        app.update();
+    }
+    let foreign_textures_live = |app: &mut App| -> Vec<bool> {
+        let scene = take_queued(app.world_mut(), entity).expect("a scene");
+        let images = app.world().resource::<Assets<Image>>();
+        let foreign = scene.batches.iter().filter(|b| b.texture != scene.atlas);
+        foreign.map(|b| images.contains(b.texture)).collect()
+    };
+    assert_eq!(foreign_textures_live(&mut app), [true]);
+
+    app.world_mut().resource_mut::<FontAtlasSet>().clear();
+    for _ in 0..4 {
+        app.update();
+    }
+    let mut config = app
+        .world_mut()
+        .get_mut::<TerminalRenderConfig>(entity)
+        .unwrap();
+    config.theme.foreground = Color::srgb(1.0, 0.0, 0.0);
+    app.update();
+    let live = foreign_textures_live(&mut app);
+    assert!(
+        !live.is_empty() && live.iter().all(|live| *live),
+        "{live:?}"
+    );
+}
+
+#[test]
 fn failed_advance_discards_previous_measurement_and_pending_content() {
     use bevy::ecs::system::SystemState;
     let mut app = text_app();
