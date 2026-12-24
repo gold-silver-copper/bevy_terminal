@@ -289,7 +289,7 @@ fn shades_are_opaque_dots_at_their_density() {
 /// checkerboard keeps alternating across the edges between cells.
 #[test]
 fn shades_tile_across_cells() {
-    for (width, height) in SHADE_CELLS {
+    for (width, height) in SHADE_CELLS.into_iter().chain([(8, 17)]) {
         let ink = ink(0x2592, width, height);
         let at = |x: u32, y: u32| ink[(y * width + x) as usize];
         for y in 0..height {
