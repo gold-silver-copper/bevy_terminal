@@ -606,6 +606,18 @@ mod tests {
     }
 
     #[test]
+    fn text_after_a_cancelled_control_sequence_is_drawn() {
+        let mut backend = RatatuiBackend::new(4, 1);
+        // CAN and SUB abort the sequence they are in.
+        for symbol in ["\x1b[31mOK", "\x1b[31\x18OK", "\x1b[31\x1aOK"] {
+            let cell = Cell::new(symbol);
+            backend.draw([(0, 0, &cell)].into_iter()).unwrap();
+            let shown = backend.grid().cell((0, 0)).unwrap().symbol();
+            assert_eq!(shown, "OK", "{symbol:?}");
+        }
+    }
+
+    #[test]
     fn ascii_fast_path_matches_slow_path_and_respects_forced_width() {
         use std::num::NonZeroU16;
         let style = Style::new()
