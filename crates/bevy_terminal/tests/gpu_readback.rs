@@ -512,6 +512,35 @@ fn atlas_entries_survive_font_switches_and_partial_repaints() {
     );
 }
 
+/// Both diagonal quadrant pairs span the whole cell. With padding, two
+/// 1024×1024 sprites fit neither side by side nor stacked in the 2048² atlas.
+#[test]
+#[ignore = "requires a GPU"]
+fn sprites_beyond_the_largest_atlas_still_draw() {
+    let mut grid = TerminalGrid::new((2, 1));
+    grid.set_cell((0, 0), &TerminalCell::new("▚"));
+    grid.set_cell((1, 0), &TerminalCell::new("▞"));
+    let config = TerminalRenderConfig {
+        sizing: TerminalSizing::Fixed {
+            cell_size: Vec2::splat(1024.0),
+            font_size: 20.0,
+        },
+        theme: TerminalTheme {
+            foreground: Color::WHITE,
+            background: Color::BLACK,
+            ..default()
+        },
+        ..default()
+    };
+    let (data, size) = render_headless(grid, config);
+    let width = size.x / 2;
+    for cell in 0..2 {
+        let has_ink = (0..size.y)
+            .any(|y| (cell * width..(cell + 1) * width).any(|x| texel(&data, size, x, y)[0] > 128));
+        assert!(has_ink, "no ink in cell {cell}");
+    }
+}
+
 /// The atlas starts small and is replaced by a larger texture when the glyphs
 /// shown outgrow it; what is drawn from the grown atlas must be what a
 /// terminal that showed everything at once draws.
