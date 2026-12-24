@@ -238,6 +238,18 @@ fn queued_atlas_uploads_never_exceed_one_atlas() {
     }
 }
 
+#[test]
+fn a_sprite_draws_alone_after_a_screen_that_overflows_the_atlas() {
+    let (mut app, entities) = app(1, 200.0);
+    let entity = entities[0];
+    fill_with(&mut app, entity, '⠁'..='⣿');
+    app.update();
+    fill_with(&mut app, entity, std::iter::once('⣿'));
+    app.update();
+    let stats = app.world().get::<TerminalStats>(entity).unwrap();
+    assert!(stats.glyph_quads > 0, "the lone Braille cell must be drawn");
+}
+
 /// A screen whose glyphs overflow the largest atlas draws the rest from
 /// Bevy's atlases; the overflow is not remembered, so a later change that
 /// brings no new glyph shapes nothing.
