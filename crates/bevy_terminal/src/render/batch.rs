@@ -1238,7 +1238,20 @@ fn sync_terminal(
     };
     let mut cx = text.context();
     let mut last = false;
+    // Sprites the atlas had no room for may fit what a changed grid shows.
+    let mut restart = glyph_atlas.lost_sprite
+        && (retained.drawn)
+            .is_none_or(|drawn| (drawn.grid, drawn.revision) != (now.grid, now.revision));
     let mut scene = loop {
+        // The atlas filled up: start it afresh, larger while it can grow,
+        // with only what this frame shows. Glyphs that do not fit the
+        // largest atlas are drawn from Bevy's atlases.
+        if restart {
+            debug!("bevy_terminal: glyph atlas full; rebuilding it for the current frame");
+            shapes.clear();
+            last = !glyph_atlas.restart();
+            input.repaint = Repaint::Full;
+        }
         let scene = build_scene(
             input,
             &mut cx,
@@ -1249,19 +1262,13 @@ fn sync_terminal(
             stats,
         );
         // A failed scene is not drawn, so it is not rebuilt either.
-        if last || !glyph_atlas.overflowed || cx.failure.is_some() {
+        restart = glyph_atlas.overflowed && !last;
+        if !restart || cx.failure.is_some() {
             break scene;
         }
-        // The atlas filled up: start it afresh, larger while it can grow,
-        // with only what this frame shows. Glyphs that do not fit the
-        // largest atlas are drawn from Bevy's atlases.
-        debug!("bevy_terminal: glyph atlas full; rebuilding it for the current frame");
-        shapes.clear();
-        last = !glyph_atlas.restart();
-        input.repaint = Repaint::Full;
     };
     // An overflow is this update's alone: only a glyph that does not fit
-    // later starts the atlas afresh again.
+    // later, or a sprite left blank, starts the atlas afresh again.
     glyph_atlas.overflowed = false;
     // A failed scene took its time too.
     #[cfg(feature = "timings")]

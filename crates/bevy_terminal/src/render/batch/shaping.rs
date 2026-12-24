@@ -452,6 +452,9 @@ pub(super) struct UnifiedGlyphAtlas {
     /// Whether an entry the largest atlas could hold did not fit; the sync
     /// that sees it starts the atlas afresh.
     pub(super) overflowed: bool,
+    /// Whether that entry was a sprite, which no other atlas holds: it is
+    /// blank until the atlas starts afresh.
+    pub(super) lost_sprite: bool,
     /// The Bevy atlases that cached runs without room here draw from, kept
     /// alive as long as those runs.
     pub(super) borrowed: Vec<Handle<Image>>,
@@ -477,6 +480,7 @@ impl Default for UnifiedGlyphAtlas {
             row_height: 0,
             uploads: Vec::new(),
             overflowed: false,
+            lost_sprite: false,
             borrowed: Vec::new(),
             fresh: true,
             #[cfg(test)]
@@ -551,6 +555,7 @@ impl UnifiedGlyphAtlas {
         }
         if x + size.x + 1 > self.size || y + size.y + 1 > self.size {
             self.overflowed = true;
+            self.lost_sprite |= matches!(key, AtlasKey::Sprite { .. });
             return None;
         }
         let ink = alpha_ink(&pixels, size);
@@ -590,6 +595,7 @@ impl UnifiedGlyphAtlas {
         self.row_height = 0;
         self.uploads.clear();
         self.overflowed = false;
+        self.lost_sprite = false;
         self.borrowed.clear();
         self.fresh = true;
     }

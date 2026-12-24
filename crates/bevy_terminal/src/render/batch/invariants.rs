@@ -250,6 +250,33 @@ fn a_sprite_draws_alone_after_a_screen_that_overflows_the_atlas() {
     assert!(stats.glyph_quads > 0, "the lone Braille cell must be drawn");
 }
 
+/// The atlas starts afresh for a lost sprite only when the grid changed: a
+/// blink frees no room.
+#[test]
+fn a_blinking_cursor_does_not_rebuild_an_atlas_too_small_for_the_screen() {
+    let (mut app, entities) = app(1, 200.0);
+    let entity = entities[0];
+    let step = std::time::Duration::from_millis(250);
+    app.insert_resource(bevy::time::TimeUpdateStrategy::ManualDuration(step));
+    let mut config = app
+        .world_mut()
+        .get_mut::<TerminalRenderConfig>(entity)
+        .unwrap();
+    config.cursor.blink_hz = Some(2.0);
+    fill_with(&mut app, entity, '⠁'..='⣿');
+    let mut grid = app.world_mut().get_mut::<TerminalGrid>(entity).unwrap();
+    grid.set_cursor_visible(true);
+    app.update();
+    let state = app.world().get::<BatchMainState>(entity).unwrap();
+    assert!(state.glyph_atlas.lost_sprite, "the screen must not fit");
+    for _ in 0..2 {
+        take_queued(app.world_mut(), entity);
+        app.update();
+        assert!(queued(app.world(), entity).is_some(), "the cursor blinked");
+        assert_eq!(shape_misses(&app, entity), 0);
+    }
+}
+
 /// A screen whose glyphs overflow the largest atlas draws the rest from
 /// Bevy's atlases; the overflow is not remembered, so a later change that
 /// brings no new glyph shapes nothing.
