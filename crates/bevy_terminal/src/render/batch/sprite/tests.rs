@@ -501,11 +501,16 @@ fn ellipse_pieces_trace_their_quarter_in_order() {
 
 #[test]
 fn checkerboards_keep_alternating_across_stacked_cells() {
-    let (width, height) = (10, 22);
-    for codepoint in [0x1fb95, 0x1fb96] {
-        let ink = ink(codepoint, width, height);
-        for x in 0..width {
-            assert_ne!(ink[((height - 1) * width + x) as usize], ink[x as usize]);
+    for (width, height) in SMALL_CELLS.into_iter().chain([(10, 22), (11, 20)]) {
+        for codepoint in [0x1fb95, 0x1fb96] {
+            let ink = ink(codepoint, width, height);
+            for x in 0..width {
+                assert_ne!(
+                    ink[((height - 1) * width + x) as usize],
+                    ink[x as usize],
+                    "{width}x{height} column {x}"
+                );
+            }
         }
     }
 }

@@ -3,10 +3,10 @@
 //! and `octants.txt`).
 
 use super::box_drawing::{Style, diagonal, lines};
-use super::canvas::{Canvas, Path, Shade};
+use super::canvas::{Canvas, Path, Shade, dot_grid};
 use super::shapes::{LEFT, LOWER, RIGHT, UPPER, block, corner_triangle_shade, full};
 use super::{ARC_KAPPA, Corner, Edge, Fraction, Horizontal, Metrics, Vertical, fill, fill_grid};
-use bevy::math::DVec2;
+use bevy::math::{DVec2, UVec2};
 
 /// The cells (bits row-major from the lowest, in a 2 × 4 grid) of the octants
 /// U+1CD00–1CDE5: the patterns no other block character draws.
@@ -470,9 +470,10 @@ fn cell_diagonals(codepoint: u32, canvas: &mut Canvas, metrics: Metrics) {
 
 fn checkerboard(metrics: Metrics, canvas: &mut Canvas, parity: u32) {
     let (width, height) = (metrics.cell_width, metrics.cell_height);
-    let x_size = 4;
-    // At least one row, so a wide, shallow cell still alternates.
-    let y_size = ((4.0 * (f64::from(height) / f64::from(width))).round() as u32).max(1);
+    let UVec2 {
+        x: x_size,
+        y: y_size,
+    } = dot_grid(4, UVec2::new(width, height));
     for x in 0..x_size {
         let (x0, x1) = (width * x / x_size, width * (x + 1) / x_size);
         for y in 0..y_size {
