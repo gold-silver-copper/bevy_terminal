@@ -362,7 +362,8 @@ fn initialize_terminal<S: TerminalSource>(add: On<Add<S>>, mut commands: Command
     commands
         .entity(add.entity)
         .queue_silenced(move |mut entity: EntityWorldMut| {
-            if !entity.contains::<TerminalRenderConfig>() {
+            // Nor does one whose source was removed before it runs.
+            if !(entity.contains::<S>() && entity.contains::<TerminalRenderConfig>()) {
                 return;
             }
             if entity.contains::<BatchMainState>() {
@@ -1212,8 +1213,9 @@ fn sync_terminal(
             // render world. If a newer payload is already waiting in the main world, make its
             // replacement a complete image of the newest grid so rows changed by an intermediate
             // payload cannot be lost when that payload is superseded.
-            let Some(repaint) = Repaint::for_rows(rows, now.size.height, submissions.all_drawn())
-            else {
+            // An image that `publish` is about to replace needs a complete one too.
+            let intact = submissions.all_drawn() && is_sized(&text.images, output.id(), size);
+            let Some(repaint) = Repaint::for_rows(rows, now.size.height, intact) else {
                 retained.drawn = Some(now);
                 retained.blink = blink;
                 return Ok(None);
@@ -1235,7 +1237,6 @@ fn sync_terminal(
         blink,
     };
     let mut cx = text.context();
-    let mut last = false;
     let mut scene = loop {
         let scene = build_scene(
             input,
@@ -1247,26 +1248,28 @@ fn sync_terminal(
             stats,
         );
         // A failed scene is not drawn, so it is not rebuilt either.
-        if last || !glyph_atlas.overflowed || cx.failure.is_some() {
+        if glyph_atlas.last || !glyph_atlas.overflowed || cx.failure.is_some() {
             break scene;
         }
         // The atlas filled up: start it afresh, larger while it can grow,
         // with only what this frame shows. Glyphs that do not fit the
-        // largest atlas are drawn from Bevy's atlases.
+        // largest atlas are drawn from Bevy's atlases, or images of their own.
         debug!("bevy_terminal: glyph atlas full; rebuilding it for the current frame");
         shapes.clear();
-        last = !glyph_atlas.restart();
+        glyph_atlas.restart();
         input.repaint = Repaint::Full;
     };
     // An overflow is this update's alone: only a glyph that does not fit
     // later starts the atlas afresh again.
     glyph_atlas.overflowed = false;
-    if let Some(failure) = cx.failure {
-        return Err(failure.into());
-    }
+    glyph_atlas.last = false;
+    // A failed scene took its time too.
     #[cfg(feature = "timings")]
     {
         stats.scene_ns = scene_start.elapsed().as_nanos().min(u128::from(u64::MAX)) as u64;
+    }
+    if let Some(failure) = cx.failure {
+        return Err(failure.into());
     }
     let geometry = publish(
         &mut text.images,
@@ -1287,6 +1290,11 @@ fn sync_terminal(
     Ok(Some(geometry))
 }
 
+/// Whether the `output` image exists at `size`.
+fn is_sized(images: &Assets<Image>, output: AssetId<Image>, size: UVec2) -> bool {
+    images.get(output).is_some_and(|image| image.size() == size)
+}
+
 /// Sizes `output` to `geometry`, the only way geometry is published, so an
 /// image and the geometry describing it cannot disagree. The image is
 /// reallocated in place so its handle stays stable; the render world
@@ -1296,9 +1304,7 @@ fn publish(
     output: AssetId<Image>,
     geometry: TerminalGeometry,
 ) -> Result<TerminalGeometry, SyncError> {
-    if images
-        .get(output)
-        .is_none_or(|image| image.size() != geometry.size)
+    if !is_sized(images, output, geometry.size)
         && images
             .insert(output, make_target_image(geometry.size))
             .is_err()

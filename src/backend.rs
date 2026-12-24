@@ -309,6 +309,8 @@ fn printable(symbol: &str) -> Cow<'_, str> {
         '\u{80}'..='\u{9f}' => [Some('\x1b'), char::from_u32(u32::from(c) - 0x40)],
         _ => [Some(c), None],
     };
+    // CAN and SUB abort the sequence or string they are in.
+    let cancels = |c: char| matches!(c, '\x18' | '\x1a');
     let symbol: String = symbol.chars().flat_map(seven_bit).flatten().collect();
     let mut parts = symbol.split('\x1b');
     let mut shown = String::from(parts.next().unwrap_or_default());
@@ -324,13 +326,14 @@ fn printable(symbol: &str) -> Cow<'_, str> {
             _ => first.filter(|c| matches!(c, ']' | 'P' | 'X' | '^' | '_')),
         };
         if let Some(introducer) = string {
-            if let Some((_, text)) = part.split_once('\x07').filter(|_| introducer == ']') {
+            let ends = |c| cancels(c) || (c == '\x07' && introducer == ']');
+            if let Some((_, text)) = part.split_once(ends) {
                 string = None;
                 shown.push_str(text);
             }
         } else if first == Some('[') {
             // A control sequence runs to its final byte.
-            rest.find(|c| ('\x40'..='\x7e').contains(c));
+            rest.find(|c| ('\x40'..='\x7e').contains(c) || cancels(*c));
             shown.push_str(rest.as_str());
         } else {
             // Any other sequence is intermediate bytes and a final one, as
@@ -603,6 +606,22 @@ mod tests {
             assert_eq!(printable(other), "c", "{other:?}");
         }
         assert!(matches!(printable("e\u{301}"), Cow::Borrowed(_)));
+    }
+
+    #[test]
+    fn text_after_a_cancelled_control_sequence_is_drawn() {
+        let mut backend = RatatuiBackend::new(4, 1);
+        // CAN and SUB abort the sequence they are in.
+        for symbol in ["\x1b[31mOK", "\x1b[31\x18OK", "\x1b[31\x1aOK"] {
+            let cell = Cell::new(symbol);
+            backend.draw([(0, 0, &cell)].into_iter()).unwrap();
+            let shown = backend.grid().cell((0, 0)).unwrap().symbol();
+            assert_eq!(shown, "OK", "{symbol:?}");
+        }
+        // They abort strings too, and the two-character sequences.
+        for symbol in ["\x1b]0;a\x18OK", "\x1bPa\x1b[1\x1aOK", "\x1b(\x18OK"] {
+            assert_eq!(printable(symbol), "OK", "{symbol:?}");
+        }
     }
 
     #[test]

@@ -264,9 +264,12 @@ fn ink(codepoint: u32, width: u32, height: u32) -> Vec<bool> {
 
 const SHADE_CELLS: [(u32, u32); 6] = [(8, 16), (9, 17), (11, 21), (14, 31), (18, 36), (28, 62)];
 
+/// Cells with fewer pixels than the shades have dots, along either axis.
+const SMALL_CELLS: [(u32, u32); 6] = [(2, 4), (3, 7), (4, 8), (5, 10), (7, 15), (8, 17)];
+
 #[test]
 fn shades_are_opaque_dots_at_their_density() {
-    for (width, height) in SHADE_CELLS {
+    for (width, height) in SHADE_CELLS.into_iter().chain([(2, 4), (4, 8)]) {
         for (codepoint, density) in [(0x2591, 0.25), (0x2592, 0.5), (0x2593, 0.75)] {
             let ink = ink(codepoint, width, height);
             let inked = ink.iter().filter(|inked| **inked).count() as f64 / ink.len() as f64;
@@ -285,11 +288,37 @@ fn shades_are_opaque_dots_at_their_density() {
     }
 }
 
+/// Half-scale 4x8 cells still draw `▒` with coverage strictly between `░` and `▓`.
+#[test]
+fn shades_are_visible_and_ordered_in_narrow_cells() {
+    let metrics = metrics(4, 8, 1);
+    let coverage = |codepoint| -> u32 {
+        cell_alpha(codepoint, metrics)
+            .into_iter()
+            .map(u32::from)
+            .sum()
+    };
+    let [light, medium, dark] = [0x2591, 0x2592, 0x2593].map(coverage);
+    let full = metrics.cell_width * metrics.cell_height * 255;
+    assert!(
+        medium > 0,
+        "U+2592 drew no ink in {}x{} cell (light={light}, medium={medium}, dark={dark})",
+        metrics.cell_width,
+        metrics.cell_height
+    );
+    assert!(
+        0 < light && light < medium && medium < dark && dark < full,
+        "shades in {}x{} cell must increase from light to dark (light={light}, medium={medium}, dark={dark}, full={full})",
+        metrics.cell_width,
+        metrics.cell_height
+    );
+}
+
 /// Every pattern period fits the cell a whole number of times, so the
 /// checkerboard keeps alternating across the edges between cells.
 #[test]
 fn shades_tile_across_cells() {
-    for (width, height) in SHADE_CELLS {
+    for (width, height) in SHADE_CELLS.into_iter().chain(SMALL_CELLS) {
         let ink = ink(0x2592, width, height);
         let at = |x: u32, y: u32| ink[(y * width + x) as usize];
         for y in 0..height {
@@ -470,6 +499,22 @@ fn ellipse_pieces_trace_their_quarter_in_order() {
     assert_eq!([top_right[2].x, bottom_right[1].x], [top_right[3].x; 2]);
 }
 
+#[test]
+fn checkerboards_keep_alternating_across_stacked_cells() {
+    for (width, height) in SMALL_CELLS.into_iter().chain([(10, 22), (11, 20)]) {
+        for codepoint in [0x1fb95, 0x1fb96] {
+            let ink = ink(codepoint, width, height);
+            for x in 0..width {
+                assert_ne!(
+                    ink[((height - 1) * width + x) as usize],
+                    ink[x as usize],
+                    "{width}x{height} column {x}"
+                );
+            }
+        }
+    }
+}
+
 /// The two checkerboards are each other's negative, even in a cell too
 /// shallow for a whole checker row.
 #[test]
@@ -485,6 +530,21 @@ fn checkerboards_are_complementary_in_shallow_cells() {
             "{label}"
         );
     }
+}
+
+/// So they are in a cell too narrow for a whole checker column.
+#[test]
+fn checkerboards_are_complementary_in_narrow_cells() {
+    let metrics = metrics(2, 4, 1);
+    let [even, odd] = [0x1fb95, 0x1fb96].map(|codepoint| cell_alpha(codepoint, metrics));
+    let inked = |cell: &[u8]| cell.iter().filter(|alpha| **alpha > 0).count();
+    assert!(
+        inked(&even) > 0 && inked(&odd) > 0,
+        "inked pixels of 8: {} and {}",
+        inked(&even),
+        inked(&odd)
+    );
+    assert!(even.iter().zip(&odd).all(|(e, o)| (*e > 0) != (*o > 0)));
 }
 
 /// The unallocated U+1FB93 between two sprites is left to the font.

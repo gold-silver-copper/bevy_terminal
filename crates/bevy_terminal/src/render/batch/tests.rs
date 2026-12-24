@@ -524,6 +524,56 @@ fn stretched_glyphs_drawn_from_bevys_atlas_sample_only_their_ink() {
 }
 
 #[test]
+fn a_scene_draws_only_from_live_textures_after_bevys_atlases_are_cleared() {
+    let mut app = text_app();
+    let font = app
+        .world_mut()
+        .resource_mut::<Assets<Font>>()
+        .add(Font::from_bytes(
+            include_bytes!("../../../assets/fonts/fidelity/FidelityNerdSymbols.ttf").to_vec(),
+        ));
+    let mut terminal = TerminalGrid::new((1, 1));
+    write_text(&mut terminal, "\u{e0c0}");
+    // The stretched flame is wider than the largest atlas, so it is drawn
+    // from Bevy's.
+    let config = TerminalRenderConfig {
+        font: super::super::FontFaces::regular(font),
+        sizing: TerminalSizing::Fixed {
+            cell_size: Vec2::new(4200.0, 40.0),
+            font_size: 20.0,
+        },
+        ..default()
+    };
+    let entity = app.world_mut().spawn((terminal, config)).id();
+    for _ in 0..4 {
+        app.update();
+    }
+    let foreign_textures_live = |app: &mut App| -> Vec<bool> {
+        let scene = take_queued(app.world_mut(), entity).expect("a scene");
+        let images = app.world().resource::<Assets<Image>>();
+        let foreign = scene.batches.iter().filter(|b| b.texture != scene.atlas);
+        foreign.map(|b| images.contains(b.texture)).collect()
+    };
+    assert_eq!(foreign_textures_live(&mut app), [true]);
+
+    app.world_mut().resource_mut::<FontAtlasSet>().clear();
+    for _ in 0..4 {
+        app.update();
+    }
+    let mut config = app
+        .world_mut()
+        .get_mut::<TerminalRenderConfig>(entity)
+        .unwrap();
+    config.theme.foreground = Color::srgb(1.0, 0.0, 0.0);
+    app.update();
+    let live = foreign_textures_live(&mut app);
+    assert!(
+        !live.is_empty() && live.iter().all(|live| *live),
+        "{live:?}"
+    );
+}
+
+#[test]
 fn failed_advance_discards_previous_measurement_and_pending_content() {
     use bevy::ecs::system::SystemState;
     let mut app = text_app();
@@ -735,6 +785,32 @@ fn the_output_image_is_resized_against_its_real_size() {
     write_text(&mut grid(&mut app, entity), "more");
     app.update();
     assert_eq!(image_size(&app), size);
+}
+
+#[test]
+fn a_restored_output_image_is_drawn_whole() {
+    let mut app = text_app();
+    let mut terminal = TerminalGrid::new((2, 2));
+    terminal.set_cell((0, 0), &TerminalCell::new("█"));
+    let entity = app.world_mut().spawn(terminal).id();
+    for _ in 0..4 {
+        app.update();
+    }
+    drain_pending(&mut app);
+    let texture = app.world().get::<TerminalTexture>(entity).unwrap().clone();
+    let size = texture.measured().unwrap().size();
+    // An image of another size takes the place of the drawn one.
+    app.world_mut()
+        .resource_mut::<Assets<Image>>()
+        .insert(texture.image.id(), make_target_image(size + UVec2::ONE))
+        .unwrap();
+    app.update();
+    grid(&mut app, entity).set_cell((0, 1), &TerminalCell::new("█"));
+    app.update();
+    let images = app.world().resource::<Assets<Image>>();
+    assert_eq!(images.get(texture.image.id()).unwrap().size(), size);
+    let stats = app.world().get::<TerminalStats>(entity).unwrap();
+    assert_eq!(stats.glyph_quads, 2, "the new image shows both blocks");
 }
 
 #[test]
@@ -2593,6 +2669,41 @@ fn stats_count_only_the_submitted_payload() {
     assert_eq!(payload(unpublished), [0; 4], "{unpublished}");
 }
 
+#[cfg(feature = "timings")]
+#[test]
+fn a_failed_scene_reports_the_time_it_took() {
+    let mut app = text_app();
+    let mut terminal = TerminalGrid::new((4, 2));
+    write_text(&mut terminal, "AB");
+    let entity = app.world_mut().spawn(terminal).id();
+    for _ in 0..4 {
+        app.update();
+    }
+    let stats = |app: &App| *app.world().get::<TerminalStats>(entity).unwrap();
+    grid(&mut app, entity).set_cell((2, 0), &TerminalCell::new("A"));
+    app.update();
+    assert!(stats(&app).scene_ns > 0, "a drawn scene is timed");
+
+    // "A" is shaped again from a Bevy atlas that has gone.
+    let atlases = app.world().resource::<FontAtlasSet>().values().flatten();
+    let textures: Vec<_> = atlases.map(|atlas| atlas.texture.id()).collect();
+    let mut images = app.world_mut().resource_mut::<Assets<Image>>();
+    for id in textures {
+        images.remove(id).unwrap();
+    }
+    let mut state = app.world_mut().get_mut::<BatchMainState>(entity).unwrap();
+    state.shapes.clear();
+    grid(&mut app, entity).set_cell((3, 0), &TerminalCell::new("A"));
+    app.update();
+    assert_eq!(
+        app.world().get::<TerminalTexture>(entity).unwrap().status,
+        TerminalStatus::Failed(TerminalFailure::ShapingFailed)
+    );
+    let failed = stats(&app);
+    assert!(failed.shape_misses > 0, "a scene was attempted: {failed}");
+    assert!(failed.scene_ns > 0, "the failed scene took time: {failed}");
+}
+
 #[test]
 fn full_rebuilds_merge_identical_backgrounds_vertically() {
     let mut app = text_app();
@@ -3414,6 +3525,51 @@ fn custom_source_auto_requires_render_config() {
             .and_then(TerminalTexture::measured)
             .map(TerminalGeometry::grid),
         Some(GridSize::new(4, 2))
+    );
+}
+
+#[test]
+fn a_source_removed_while_it_is_added_leaves_no_terminal_behind() {
+    use bevy::ecs::{lifecycle::HookContext, world::DeferredWorld};
+    #[derive(Component)]
+    struct CustomSource(TerminalGrid);
+
+    impl TerminalSource for CustomSource {
+        fn grid(&self) -> &TerminalGrid {
+            &self.0
+        }
+    }
+
+    #[derive(Component)]
+    #[component(on_add = cancel)]
+    struct Cancel;
+
+    fn cancel(mut world: DeferredWorld, context: HookContext) {
+        let mut commands = world.commands();
+        commands.entity(context.entity).remove::<TerminalGrid>();
+    }
+
+    let mut app = text_app();
+    app.add_plugins(TerminalSourcePlugin::<CustomSource>::default());
+    let entity = app
+        .world_mut()
+        .spawn((Cancel, TerminalGrid::new((4, 2))))
+        .id();
+    app.update();
+    assert!(app.world().get::<TerminalGrid>(entity).is_none());
+    let abandoned = app.world().get::<TerminalTexture>(entity).is_some();
+    // The entity's only source from here on is drawn.
+    app.world_mut()
+        .entity_mut(entity)
+        .insert(CustomSource(TerminalGrid::new((5, 3))));
+    for _ in 0..3 {
+        app.update();
+    }
+    let texture = app.world().get::<TerminalTexture>(entity);
+    let drawn = texture.and_then(TerminalTexture::measured);
+    assert_eq!(
+        (abandoned, drawn.map(TerminalGeometry::grid)),
+        (false, Some(GridSize::new(5, 3)))
     );
 }
 
