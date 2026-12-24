@@ -1263,12 +1263,13 @@ fn sync_terminal(
     // An overflow is this update's alone: only a glyph that does not fit
     // later starts the atlas afresh again.
     glyph_atlas.overflowed = false;
-    if let Some(failure) = cx.failure {
-        return Err(failure.into());
-    }
+    // A failed scene took its time too.
     #[cfg(feature = "timings")]
     {
         stats.scene_ns = scene_start.elapsed().as_nanos().min(u128::from(u64::MAX)) as u64;
+    }
+    if let Some(failure) = cx.failure {
+        return Err(failure.into());
     }
     let geometry = publish(
         &mut text.images,
