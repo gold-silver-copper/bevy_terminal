@@ -470,6 +470,17 @@ fn ellipse_pieces_trace_their_quarter_in_order() {
     assert_eq!([top_right[2].x, bottom_right[1].x], [top_right[3].x; 2]);
 }
 
+#[test]
+fn checkerboards_keep_alternating_across_stacked_cells() {
+    let (width, height) = (10, 22);
+    for codepoint in [0x1fb95, 0x1fb96] {
+        let ink = ink(codepoint, width, height);
+        for x in 0..width {
+            assert_ne!(ink[((height - 1) * width + x) as usize], ink[x as usize]);
+        }
+    }
+}
+
 /// The two checkerboards are each other's negative, even in a cell too
 /// shallow for a whole checker row.
 #[test]
