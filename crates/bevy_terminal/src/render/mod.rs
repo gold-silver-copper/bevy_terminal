@@ -96,8 +96,9 @@ impl BlinkConfig {
 /// When a style falls back to another face, `synthesize` (default `true`)
 /// controls whether the bold weight / italic style is still *requested* from
 /// that face, so a variable font or a system family can produce it from its own
-/// axes or sibling faces. With `synthesize` off, the fallback face is used
-/// exactly as is (no faux bold or oblique).
+/// axes or sibling faces. Italic text in a font without italics is slanted.
+/// With `synthesize` off, the fallback face is used exactly as is (no faux
+/// bold or oblique).
 #[derive(Clone, Debug, PartialEq)]
 pub struct FontFaces {
     /// Regular text. The default is Bevy's built-in font, which covers

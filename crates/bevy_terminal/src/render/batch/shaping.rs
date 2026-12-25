@@ -38,6 +38,9 @@ pub(super) struct ShapedRun {
     pub(super) advance: f32,
     /// The vertical metrics of the face that shaped the run.
     pub(super) face: Option<super::metrics::FaceLineMetrics>,
+    /// The degrees to lean the glyphs by when italics were asked of a font
+    /// that has none. Bevy rasterizes them upright.
+    pub(super) skew: Option<f32>,
 }
 
 /// How runs are laid out: the configuration, the physical raster metrics,
@@ -164,7 +167,9 @@ pub(super) fn shape_run(
     }
     let line = computed.buffer().lines().next()?;
     let metrics = line.metrics();
-    let face = line.runs().next().and_then(|run| {
+    let first = line.runs().next();
+    let skew = first.as_ref().and_then(|run| run.synthesis().skew());
+    let face = first.and_then(|run| {
         let face = run.metrics();
         super::metrics::FaceLineMetrics::new(
             face.ascent,
@@ -186,6 +191,7 @@ pub(super) fn shape_run(
         descent: metrics.descent,
         advance: metrics.advance,
         face,
+        skew,
     })
 }
 
@@ -414,12 +420,41 @@ pub(super) fn resample(pixels: &[u8], from: UVec2, to: UVec2) -> Vec<u8> {
     result
 }
 
+/// Leans the coverage of `size` straight-alpha RGBA8 `pixels` right by `slope`
+/// about a baseline `rise` rows below their top. Returns the pixels, how many
+/// columns left of the original they start, and their width.
+fn slant(pixels: &[u8], size: UVec2, rise: i32, slope: f32) -> (Vec<u8>, i32, u32) {
+    let shift = |row: u32| (rise as f32 - row as f32 - 0.5) * slope;
+    let (top, bottom) = (shift(0), shift(size.y.saturating_sub(1)));
+    let left = top.min(bottom).floor() as i32;
+    let right = top.max(bottom).ceil() as i32;
+    let width = size.x.saturating_add_signed(right - left);
+    let row_bytes = size.x.max(1) as usize * 4;
+    let mut slanted = Vec::with_capacity(width as usize * size.y as usize * 4);
+    for (y, row) in (0..size.y).zip(pixels.chunks(row_bytes)) {
+        let alpha = |x: i32| {
+            let texel = usize::try_from(x).ok().and_then(|x| row.get(x * 4 + 3));
+            texel.copied().map_or(0.0, f32::from)
+        };
+        for x in 0..width as i32 {
+            // Between the two source columns this one falls on.
+            let at = (x + left) as f32 - shift(y);
+            let (column, part) = (at.floor() as i32, at - at.floor());
+            let coverage = alpha(column) * (1.0 - part) + alpha(column + 1) * part;
+            slanted.extend_from_slice(&[255, 255, 255, coverage.round() as u8]);
+        }
+    }
+    (slanted, left, width)
+}
+
 /// What a unified atlas entry holds: a copy of a Bevy atlas glyph,
-/// resampled to a size if one is given (even its own), or a procedurally
-/// drawn sprite for a cell size.
+/// resampled to a size if one is given (even its own), one slanted about a
+/// baseline so many rows below its top, or a procedurally drawn sprite for a
+/// cell size.
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub(super) enum AtlasKey {
     Glyph(SourceGlyph, Option<UVec2>),
+    Slanted(SourceGlyph, i32),
     Sprite { codepoint: u32, size: UVec2 },
 }
 
@@ -514,6 +549,25 @@ impl UnifiedGlyphAtlas {
                 })
             },
         )
+    }
+
+    /// Copies an upright Bevy atlas glyph from its `image` into the atlas,
+    /// leaning right by `skew` degrees about the baseline `rise` rows below
+    /// its top. Returns its entry, how many columns left of the upright glyph
+    /// it starts, and its size.
+    fn cache_slanted(
+        &mut self,
+        source: SourceGlyph,
+        rise: i32,
+        skew: f32,
+        image: &Image,
+    ) -> Option<((Vec4, InkSpan), f32, Vec2)> {
+        let size = source.rect.size();
+        let pixels = texels(image, source.rect)?;
+        let (pixels, left, width) = slant(&pixels, size, rise, skew.to_radians().tan());
+        let size = UVec2::new(width, size.y);
+        let entry = self.entry(AtlasKey::Slanted(source, rise), size, || Some(pixels))?;
+        Some((entry, left as f32, size.as_vec2()))
     }
 
     /// Adds a sprite drawn for a `cell` to the atlas.
@@ -849,6 +903,8 @@ struct Fitted {
     run: ShapedRun,
     translate: Vec2,
     stretch: Option<Stretch>,
+    /// The degrees to slant ordinary text by; symbols stay upright.
+    skew: Option<f32>,
 }
 
 /// Resampling of a stretched run: its measured box (run pixels) is scaled by
@@ -893,9 +949,13 @@ fn fit_run(
         run,
         translate: translate + Vec2::new(raster.face_dx, 0.0),
         stretch: None,
+        skew: None,
     };
     let Some((constraint, measure)) = constraint_for(text, &run) else {
-        return Some(ordinary(run));
+        return Some(Fitted {
+            skew: run.skew,
+            ..ordinary(run)
+        });
     };
     let measure = |run: &ShapedRun, images: &Assets<Image>| match measure {
         Measure::Bitmaps => run_bitmaps(run),
@@ -980,6 +1040,7 @@ fn fit_run(
         run,
         translate: (Vec2::new(left, top) - offset - measured.min).map(super::metrics::snap),
         stretch,
+        skew: None,
     })
 }
 
@@ -1072,7 +1133,8 @@ pub(super) fn cached_shape<'s>(
     let Some(fitted) = fit_run(target_run, layout, cx, shaped, translate) else {
         return Cow::Borrowed(&[]);
     };
-    let (translate, stretch) = (fitted.translate, fitted.stretch);
+    let (translate, stretch, skew) = (fitted.translate, fitted.stretch, fitted.skew);
+    let baseline = fitted.run.baseline;
     let fail = |cx: &mut TextContext<'_>| -> Cow<'static, [CachedGlyph]> {
         cx.failure
             .get_or_insert_with(|| ShapingFailure::AtlasUnavailable {
@@ -1135,6 +1197,21 @@ pub(super) fn cached_shape<'s>(
             continue;
         }
         let source = SourceGlyph { texture, rect };
+        // Without room for the slanted glyph the upright one stands in.
+        if let Some(skew) = skew
+            && let Some((entry, left, size)) =
+                glyph_atlas.cache_slanted(source, (baseline - bitmap.min.y) as i32, skew, image)
+        {
+            cached.push(CachedGlyph {
+                texture: glyph_atlas.id,
+                offset: offset + Vec2::new(left, 0.0),
+                size,
+                uv: entry.0,
+                alpha_mask: true,
+                ink: entry.1,
+            });
+            continue;
+        }
         let scaled = stretch.map(|_| size.as_uvec2());
         // Without room in the atlas, or CPU pixels to copy, it is drawn from
         // Bevy's, in the same box, until the atlas starts afresh.
@@ -1602,6 +1679,7 @@ mod tests {
             descent: 0.0,
             advance: 1.0,
             face: None,
+            skew: None,
         };
         // Empty bitmaps on either side would otherwise stretch the box.
         let empty = [
@@ -1612,6 +1690,71 @@ mod tests {
         let mixed = run(vec![empty[0].clone(), valid, empty[1].clone()]);
         assert_eq!(run_bitmaps(&mixed), Some(Rect::new(2.0, 3.0, 6.0, 8.0)));
         assert_eq!(run_bitmaps(&run(empty.to_vec())), None);
+    }
+
+    #[test]
+    fn slanting_leans_each_row_about_the_baseline() {
+        // A stem three rows tall with one row below the baseline.
+        let stem = white(&[255; 4]);
+        let (pixels, left, width) = slant(&stem, UVec2::new(1, 4), 3, 1.0);
+        let alphas: Vec<u8> = pixels.as_chunks::<4>().0.iter().map(|p| p[3]).collect();
+        assert_eq!((left, width), (-1, 5));
+        // Half a pixel off the grid, each row covers two columns by halves.
+        let expected = [
+            [0, 0, 0, 128, 128],
+            [0, 0, 128, 128, 0],
+            [0, 128, 128, 0, 0],
+            [128, 128, 0, 0, 0],
+        ];
+        assert_eq!(alphas, expected.concat());
+        // Without a slope nothing moves.
+        assert_eq!(slant(&stem, UVec2::new(1, 4), 3, 0.0), (stem, 0, 1));
+    }
+
+    /// A font without italics still sets them apart: the upright glyph leans,
+    /// kept beside the upright one, on the same rows.
+    #[test]
+    fn italics_of_an_upright_font_are_slanted() {
+        with_font_layout(
+            include_bytes!("../../../assets/fonts/jetbrains-mono/JetBrainsMono-Regular.ttf"),
+            Vec2::new(10.0, 20.0),
+            16.0,
+            |layout, cx| {
+                let mut shapes = ShapeCaches::default();
+                let mut atlas = UnifiedGlyphAtlas::default();
+                let mut stats = TerminalStats::default();
+                let mut context = ShapeContext {
+                    layout,
+                    cx,
+                    shapes: &mut shapes,
+                    atlas: &mut atlas,
+                    stats: &mut stats,
+                };
+                let mut shape = |text, face| {
+                    let columns = 1;
+                    let run = cached_shape(
+                        &mut context,
+                        Run {
+                            text,
+                            face,
+                            columns,
+                        },
+                    );
+                    let [glyph] = &*run else {
+                        panic!("{text:?} is one glyph")
+                    };
+                    glyph.clone()
+                };
+                let upright = shape("l", Face::Regular);
+                let italic = shape("l", Face::Italic);
+                assert_ne!(italic.uv, upright.uv);
+                assert!(italic.size.x > upright.size.x);
+                assert_eq!(italic.size.y, upright.size.y);
+                assert_eq!(italic.offset.y, upright.offset.y);
+                // A symbol is drawn as it is, whatever the style.
+                assert_eq!(shape("→", Face::Italic).uv, shape("→", Face::Regular).uv);
+            },
+        );
     }
 
     #[test]
